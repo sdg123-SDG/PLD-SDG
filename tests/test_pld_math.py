@@ -176,3 +176,23 @@ if __name__ == "__main__":
                 print("FAIL", name, repr(e))
     print("ALL PASS" if fails == 0 else f"{fails} FAILED")
     sys.exit(1 if fails else 0)
+
+
+def test_online_mc_backfill_matches_offline_mc():
+    # 在线按步写入 + 回合结束回填 G，应与整回合写入时算出的 MC 回报完全一致；失败回合全为 0
+    rng = np.random.default_rng(0)
+    b1, b2 = ReplayBuffer(200, 1, 8, 8, 7), ReplayBuffer(200, 1, 8, 8, 7)
+    for T, succ in ((5, True), (4, False), (6, True)):
+        ep = {"images": rng.integers(0, 255, (T + 1, 1, 8, 8, 3), dtype=np.uint8), "states": rng.normal(size=(T + 1, 8)).astype(np.float32),
+              "a_base": rng.normal(size=(T, 7)).astype(np.float32), "action": rng.normal(size=(T, 7)).astype(np.float32),
+              "a_base_next": rng.normal(size=(T, 7)).astype(np.float32),
+              "reward": np.array([0.0] * (T - 1) + [1.0 if succ else 0.0], np.float32), "done": np.array([0.0] * (T - 1) + [1.0], np.float32)}
+        b1.add_episode(ep, 0.99)
+        b2.begin_episode(ep["images"][0], ep["states"][0]); idx = []
+        for t in range(T):
+            idx.append(b2.ptr)
+            b2.add_step(ep["images"][t + 1], ep["states"][t + 1], ep["a_base"][t], ep["action"][t], ep["a_base_next"][t],
+                        ep["reward"][t], ep["done"][t])
+        b2.end_episode(); b2.set_mc_returns(idx, 0.99)
+    assert np.allclose(b1.mc_return[:b1.size], b2.mc_return[:b2.size])
+    assert np.allclose(b2.mc_return[5:9], 0.0) and abs(b2.mc_return[4] - 1.0) < 1e-6 and abs(b2.mc_return[0] - 0.99 ** 4) < 1e-6

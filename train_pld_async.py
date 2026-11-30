@@ -188,6 +188,7 @@ def main():
     window_takeover = deque(maxlen=cfg.success_window)  # 只统计残差实际接管过的回合（RL 阶段、probing 前缀里没成功）
     learner_iters, last_save, env_steps = 0, 0, 0
     transitions_in = 0          # 在线 buffer 累计收到的转移数
+    ep_idx: list[int] = []      # 当前回合已写入在线 buffer 的转移位置（回合结束时回填 G）
     warm_done = cfg.warmup_episodes <= 0
     warm_end_steps = 0          # Warmup 结束时的环境步数（更新次数上限从这里开始计）
     seen_at_last_iter = -1      # 上一次迭代时的 transitions_in
@@ -197,7 +198,7 @@ def main():
     done = False
 
     def handle(msg):
-        nonlocal done, env_steps, last_save, transitions_in, warm_done, warm_end_steps
+        nonlocal done, env_steps, last_save, transitions_in, warm_done, warm_end_steps, ep_idx
         kind, body = msg
         if kind == "error":
             raise RuntimeError("Actor 进程出错：\n" + body)
@@ -207,10 +208,15 @@ def main():
         elif kind == "step":
             if body["first"] is not None:
                 online.begin_episode(*body["first"])
+                ep_idx = []
+            ep_idx.append(online.ptr)
             online.add_step(*body["next"], body["a_base"], body["action"], body["a_base_next"], body["reward"], body["done"])
             transitions_in += 1
         elif kind == "episode":
             online.end_episode()
+            if cfg.online_mc_calibration:
+                online.set_mc_returns(ep_idx, cfg.discount)   # 回溯：成功回合 G_t = γ^(T−1−t)，失败回合全 0
+            ep_idx = []
             env_steps = body["env_steps"]
             if not warm_done and body["episode"] >= cfg.warmup_episodes:
                 warm_done, warm_end_steps = True, env_steps

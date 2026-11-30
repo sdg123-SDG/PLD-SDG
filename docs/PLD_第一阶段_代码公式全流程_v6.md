@@ -190,11 +190,14 @@ $$
 G_T=0,\qquad G_t=r_t+\gamma\,G_{t+1}
 $$
 
-在线转移：
+在线转移（`online_mc_calibration=True`，默认）：在线回合结束时按这一回合入库部分的奖励回填
 
 $$
-G_t\equiv0
+G_t=r_t+\gamma G_{t+1},\qquad G_T=0\quad\Rightarrow\quad
+G_t=\begin{cases}\gamma^{\,T-1-t}, & \text{成功回合}\\ 0, & \text{失败 / 超时回合}\end{cases}
 $$
+
+回合结束前，已入库的转移暂时 $G_t=0$。`online_mc_calibration=False` 时在线样本一律 $G_t\equiv0$（v6 最初那一轮训练用的是这个）。
 
 ## 8. 策略动作（Learner 内生成，不与环境交互）
 

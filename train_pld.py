@@ -208,7 +208,7 @@ def main():
                              probe_steps=probe, on_step=on_step, seed=cfg.seed + episode_counter)
         episode_counter += 1
         online_episode += 1
-        online.add_episode(ep, cfg.discount, with_mc=False)
+        online.add_episode(ep, cfg.discount, with_mc=cfg.online_mc_calibration)
         window.append(float(st["success"]))
         log.log(event="episode", phase="warmup" if warm else "rl", episode=online_episode, env_steps=env_steps,
                 success=st["success"], steps=st["steps"], probe_steps=st["probe_steps"],

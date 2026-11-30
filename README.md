@@ -22,6 +22,7 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 | TD 目标 | $y=r+\gamma(1-d)\min_i Q'_i(x^+,\tilde a^+)$，不含熵项 |
 | 超时 | 400 步未成功按失败终止（$d=1$） |
 | Cal-QL 保守项 | 三组候选（6 维随机 / 当前策略 / 下一策略，各 10 个），策略候选用 $\max(Q,G)$ 校准，无重要性修正，LogMeanExp；预训练与在线系数都是 0.5（`--online-calql-alpha 0` 可关掉在线保守项） |
+| 校准下界 $G$ | 离线：成功轨迹的 MC 回报。在线：回合结束时回填真实 MC 回报（成功回合 $G_t=\gamma^{T-1-t}$，失败 / 超时回合为 0；`--online-mc-calibration false` 回到在线一律 $G=0$ 的 v6 原始做法） |
 | 采样 | 每次更新 128 离线 + 128 在线，Critic : Actor = 2 : 1，每次 Critic 更新后 Polyak（τ = 0.005） |
 | 异步 | Learner 每 4 轮迭代向 Actor 进程同步一次参数；更新轮数 ≤ 4 × Warmup 后的环境步数 |
 | Probing | 在线回合前 $p\sim U\{0,\dots,160\}$ 步只用 π0，不入库、不计入 250k 预算 |
@@ -68,11 +69,14 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 | `collect_base_data.py` | 用 π0 采集成功轨迹；默认读 config 里的 LoRA 设置、写到训练读取的 `offline_dir`，有任务没凑够会以非 0 退出 |
 | `pld/runcheck.py` | 数据指纹与检查点配置一致性检查 |
 | `diag_calql.py` | Cal-QL 诊断：TD 与保守项对 Q 整体平移的方向导数、梯度夹角（`--net pre` 用临时残差 Actor，即 v6；`--net online` 对应 v5） |
+| `diag_rollout.py` | 用某个在线检查点按训练方式（随机残差 + probing）重跑回合，逐步记录物体、夹爪、子目标等状态 |
+| `diag_v6.py` | 平台期诊断：Critic（Q、ΔQ、动作梯度、双 Q 分歧、TD）与残差 Actor（幅度、σ、熵、截断比例），分离线 / 在线成功 / 在线失败三组状态 |
+| `diag_failures.py` | Task 1 失败回合归因（碗滑落、抽屉未关、抓取位置 / 时机错误等启发式规则），并为每个失败回合存 GIF |
 | `smoke_real.py` | 真实 π0 + LIBERO 接口检查（与正式训练同一 q01/q99 动作空间）；`--list-tasks` 列出任务指令 |
 | `plot_runs.py` | 在线阶段曲线：整体成功率 vs 入库步数（不含 probing），残差接管后成功率 vs 真实交互步数（含 probing） |
 | `plot_fig5.py` | 论文 Fig. 5 风格的 8 任务网格图 |
 | `requirements.txt` | 实际跑通的依赖版本 |
-| `tests/test_pld_math.py` | 13 个单元测试 |
+| `tests/test_pld_math.py` | 14 个单元测试 |
 
 ## 运行
 

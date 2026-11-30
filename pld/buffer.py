@@ -105,6 +105,12 @@ class ReplayBuffer:
         self._open = nxt
         self._open_steps += 1
 
+    def set_mc_returns(self, idx, discount: float):
+        """回合结束后按这一回合的奖励倒推 G_t = r_t + γ·G_{t+1}（G_T = 0），写回这些转移的 mc_return。"""
+        idx = np.asarray(idx, np.int64)
+        if len(idx):
+            self.mc_return[idx] = monte_carlo_returns(self.reward[idx], discount)
+
     def end_episode(self):
         if getattr(self, "_open_steps", 0) > 0:
             self.episodes += 1

@@ -61,6 +61,8 @@ class PLDConfig:
     learner_during_warmup: bool = False # Warmup 期间是否做梯度更新；False = Warmup 期间所有网络都不更新
     max_updates_per_env_step: float = 4.0  # 异步版：Learner 迭代次数 ≤ 该值 × Warmup 结束后的环境步数（≤0 表示不限）
     online_calql_alpha: float = 0.5     # 在线 Critic 损失里 Cal-QL 保守项的系数 λ_C（0 = 纯 TD）
+    online_mc_calibration: bool = True  # 在线回合结束时回填真实蒙特卡洛回报作为校准下界 G（成功回合 G_t=γ^(T−1−t)，失败回合 0）；
+                                        # False = 在线样本一律 G=0（v6 原始做法）
     updates_per_env_step: int = 1       # [DOC] 串行实现：每个环境步做几轮 learner 更新（论文为异步，图 15 显示不敏感）
 
     # ---------------- Table 5 训练超参数 ----------------
