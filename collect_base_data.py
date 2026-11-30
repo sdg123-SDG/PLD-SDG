@@ -37,11 +37,13 @@ def main():
     p.add_argument("--task-ids", type=int, nargs="+", default=PAPER_TASKS)
     p.add_argument("--per-task", type=int, default=50, help="每个任务要收集的成功回合数")
     p.add_argument("--max-attempts", type=int, default=1000, help="每个任务的尝试上限（只是防死循环；目标是凑够 --per-task 条成功）")
-    p.add_argument("--checkpoint", default=None, help="默认用 PLDConfig.base_checkpoint；LoRA 微调模型传 pretrained_model 目录")
-    p.add_argument("--lora-base", default=None, help="给了则 --checkpoint 视为 PEFT adapter 目录，此为未改动的 π0 基础权重目录")
+    p.add_argument("--checkpoint", default=None,
+                   help="默认用 PLDConfig.base_checkpoint（LoRA adapter 目录，此时 --lora-base 默认取 PLDConfig.base_lora_base）")
+    p.add_argument("--lora-base", default=None,
+                   help="给了则 --checkpoint 视为 PEFT adapter 目录，此为未改动的 π0 基础权重目录；传 none 表示 --checkpoint 是完整 π0")
     p.add_argument("--camera-size", type=int, default=None, help="环境渲染分辨率；LoRA 微调数据是 128×128")
     p.add_argument("--max-episode-steps", type=int, default=400)
-    p.add_argument("--out", default="data/base_success_libero90")
+    p.add_argument("--out", default=None, help="默认 PLDConfig.offline_dir（训练读取的目录）")
     p.add_argument("--device", default="cuda")
     p.add_argument("--render-gpu", type=int, default=-1)
     p.add_argument("--libero-config", default="/root/host/sdg/SDG-VLA/config/libero")
@@ -55,7 +57,13 @@ def main():
     if a.camera_size:
         cfg.camera_size = a.camera_size
     ckpt = a.checkpoint or cfg.base_checkpoint
-    out = Path(a.out)
+    if a.lora_base is None:            # 默认与训练一致：用 config 里的 LoRA 设置
+        lora_base = cfg.base_lora_base if a.checkpoint is None else None
+    else:
+        lora_base = None if a.lora_base.lower() == "none" else a.lora_base
+    out = Path(a.out or cfg.offline_dir)
+    print(json.dumps({"checkpoint": ckpt, "lora_base": lora_base, "out": str(out)}, ensure_ascii=False), flush=True)
+    short = {}
     base = None
     for tid in a.task_ids:
         d = out / f"task_{tid:02d}"
@@ -72,7 +80,7 @@ def main():
                             a.libero_config, a.render_gpu)
         if base is None:
             t0 = time.time()
-            base = Pi0Base(ckpt, a.device, env.language, cfg.base_n_action_steps, lora_base=a.lora_base)
+            base = Pi0Base(ckpt, a.device, env.language, cfg.base_n_action_steps, lora_base=lora_base)
             print(f"π0 加载 {time.time() - t0:.0f}s", flush=True)
         base.task_text = env.language
         print(f"[task {tid}] {env.language!r}  已有 {n_ok} 条，从尝试序号 {n_att} 继续", flush=True)
@@ -92,6 +100,11 @@ def main():
             tries += 1
         env.close()
         print(f"[task {tid}] 结束：{n_ok} 条", flush=True)
+        if n_ok < a.per_task:
+            short[tid] = n_ok
+    if short:   # 有任务没凑够：明确报错（训练端也会拒绝少于 offline_success_episodes 条的数据）
+        print(json.dumps({"not_enough": short, "need": a.per_task}), flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

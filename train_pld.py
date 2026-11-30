@@ -31,6 +31,7 @@ from pld.agent import PLDAgent  # noqa: E402
 from pld.buffer import ReplayBuffer, mixed_batch  # noqa: E402
 from pld.config import PLDConfig  # noqa: E402
 from pld.rollout import run_episode  # noqa: E402
+from pld import runcheck  # noqa: E402
 
 NUM_VIEWS, STATE_DIM = 2, 8
 
@@ -111,24 +112,33 @@ def main():
     episode_counter = 0
 
     # ------------------------------------------------------------ Step 2：离线成功轨迹
-    offline = mk_buf()
+    # 必须正好有 offline_success_episodes 条成功轨迹：已有文件先全部用上，不够就现场补采，补不够就报错（不静默进入 Cal-QL）。
+    N = cfg.offline_success_episodes
+    keys = ("images", "states", "a_base", "action", "a_base_next", "reward", "done")
     off_path = out / "offline_buffer.npz"
     pre_dir = Path(cfg.offline_dir) / f"task_{cfg.task_id:02d}" if (cfg.offline_dir and not a.fake) else None
     pre_files = sorted(pre_dir.glob("ep_*.npz"), key=lambda f: int(np.load(f)["attempt"])) if pre_dir and pre_dir.is_dir() else []
     if off_path.exists():
-        offline.load_state_dict(dict(np.load(off_path)))
-        log.log(event="offline_loaded", episodes=offline.episodes, transitions=offline.size)
-    elif len(pre_files) >= cfg.offline_success_episodes:      # 读已采集好的成功轨迹（只取需要的字段）
-        keys = ("images", "states", "a_base", "action", "a_base_next", "reward", "done")
-        for f in pre_files[: cfg.offline_success_episodes]:
+        d = dict(np.load(off_path))
+        st = runcheck.check_offline_npz(d, cfg.to_dict())
+        offline = ReplayBuffer(max(int(d["meta"][1]), 1), NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim,
+                               act_bounds=bounds)
+        offline.load_state_dict(d)
+        if offline.episodes < N:
+            raise RuntimeError(f"{off_path} 只有 {offline.episodes} 条轨迹，少于 {N} 条")
+        log.log(event="offline_loaded", episodes=offline.episodes, transitions=offline.size, fingerprint=st)
+    else:
+        use = pre_files[:N]
+        cap = sum(len(np.load(f)["reward"]) for f in use) if len(use) == N else cfg.buffer_capacity
+        offline = ReplayBuffer(max(cap, 1), NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim, act_bounds=bounds)
+        for f in use:                                  # 读已采集好的成功轨迹（只取需要的字段）
             z = np.load(f)
             assert bool(z["success"]) and float(z["reward"][-1]) == 1.0, f
             offline.add_episode({k: z[k] for k in keys}, cfg.discount)
-        np.savez(off_path, **offline.state_dict())
-        log.log(event="offline_from_files", dir=str(pre_dir), episodes=offline.episodes, transitions=offline.size)
-    else:
+        if use:
+            log.log(event="offline_from_files", dir=str(pre_dir), episodes=offline.episodes, transitions=offline.size)
         attempts, succ = 0, 0
-        while offline.episodes < cfg.offline_success_episodes and attempts < cfg.offline_max_attempts:
+        while offline.episodes < N and attempts < cfg.offline_max_attempts:   # 不够的现场补采
             ep, st = run_episode(env, base, cfg, episode_counter, "base", seed=cfg.seed + episode_counter)
             episode_counter += 1
             attempts += 1
@@ -137,9 +147,9 @@ def main():
                 succ += 1
             log.log(event="offline_episode", attempt=attempts, success=st["success"], steps=st["steps"],
                     collected=offline.episodes, base_success_rate=succ / attempts)
-        if offline.episodes == 0:
-            raise RuntimeError("π_b 一条成功轨迹都没收集到，无法做 Cal-QL 预训练")
-        np.savez(off_path, **offline.state_dict())
+        if offline.episodes < N:
+            raise RuntimeError(f"只凑到 {offline.episodes} 条成功轨迹（目标 {N} 条，已尝试 {attempts} 次），不进入 Cal-QL")
+        np.savez(off_path, **offline.state_dict(cfg.to_dict()))
         log.log(event="offline_done", episodes=offline.episodes, transitions=offline.size, attempts=attempts)
     if a.stop_after == "offline":
         return
@@ -147,6 +157,9 @@ def main():
     # ------------------------------------------------------------ Step 3：Cal-QL 预训练
     cq_path = out / "critic_calql.pt"
     if cq_path.exists():
+        import torch as _t
+        saved = _t.load(str(cq_path), map_location="cpu", weights_only=False).get("cfg", {})
+        runcheck.check_or_raise(saved, cfg.to_dict(), runcheck.CALQL_KEYS, f"已有的 {cq_path}")
         agent.load(str(cq_path))
         log.log(event="calql_loaded")
     else:

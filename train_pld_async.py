@@ -32,6 +32,7 @@ from pld.buffer import ReplayBuffer, mixed_batch  # noqa: E402
 from pld.config import PLDConfig  # noqa: E402
 from pld.rollout import run_episode  # noqa: E402
 from train_pld import NUM_VIEWS, STATE_DIM, Logger, build_env_and_base, parse_args  # noqa: E402
+from pld import runcheck  # noqa: E402
 
 
 # ----------------------------------------------------------------------------- Actor 进程
@@ -97,22 +98,30 @@ def actor_main(cfg_dict, args_dict, shared, version, lock, env_steps_shared, q, 
 
 # ----------------------------------------------------------------------------- Learner（主进程）
 def load_offline(cfg, out: Path, log, bounds) -> ReplayBuffer:
-    offline = ReplayBuffer(cfg.buffer_capacity, NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim, act_bounds=bounds)
     off_path = out / "offline_buffer.npz"
     if off_path.exists():
-        offline.load_state_dict(dict(np.load(off_path)))
-        log.log(event="offline_loaded", episodes=offline.episodes, transitions=offline.size)
+        d = dict(np.load(off_path))
+        st = runcheck.check_offline_npz(d, cfg.to_dict())
+        offline = ReplayBuffer(max(int(d["meta"][1]), 1), NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim,
+                               act_bounds=bounds)
+        offline.load_state_dict(d)
+        if offline.episodes < cfg.offline_success_episodes:
+            raise RuntimeError(f"{off_path} 只有 {offline.episodes} 条轨迹，少于 {cfg.offline_success_episodes} 条")
+        log.log(event="offline_loaded", episodes=offline.episodes, transitions=offline.size, fingerprint=st)
         return offline
     pre_dir = Path(cfg.offline_dir) / f"task_{cfg.task_id:02d}"
     files = sorted(pre_dir.glob("ep_*.npz"), key=lambda f: int(np.load(f)["attempt"]))
     if len(files) < cfg.offline_success_episodes:
         raise RuntimeError(f"{pre_dir} 里只有 {len(files)} 条成功轨迹，不够 {cfg.offline_success_episodes} 条")
     keys = ("images", "states", "a_base", "action", "a_base_next", "reward", "done")
-    for f in files[: cfg.offline_success_episodes]:
+    use = files[: cfg.offline_success_episodes]
+    cap = sum(len(np.load(f)["reward"]) for f in use)
+    offline = ReplayBuffer(cap, NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim, act_bounds=bounds)
+    for f in use:
         z = np.load(f)
         assert bool(z["success"]) and float(z["reward"][-1]) == 1.0, f
         offline.add_episode({k: z[k] for k in keys}, cfg.discount)
-    np.savez(off_path, **offline.state_dict())
+    np.savez(off_path, **offline.state_dict(cfg.to_dict()))
     log.log(event="offline_from_files", dir=str(pre_dir), episodes=offline.episodes, transitions=offline.size)
     return offline
 
@@ -132,6 +141,9 @@ def main():
     dev = torch.device(cfg.device)
 
     agent = PLDAgent(cfg, NUM_VIEWS, STATE_DIM).to(dev)
+    saved_cfg = torch.load(cfg.calql_init, map_location="cpu", weights_only=False).get("cfg", {})
+    runcheck.check_or_raise(saved_cfg, cfg.to_dict(), runcheck.DATA_KEYS + runcheck.MODEL_KEYS,
+                            f"Cal-QL 检查点 {cfg.calql_init}")
     extra = agent.load(cfg.calql_init)
     log.log(event="calql_init_loaded", path=cfg.calql_init, extra=extra)
     bounds = (agent.act_lo.cpu().numpy(), agent.act_hi.cpu().numpy())
@@ -154,7 +166,7 @@ def main():
     version = ctx.Value("l", 0)
     lock = ctx.Lock()
     env_steps_shared = ctx.Value("l", 0)
-    q = ctx.Queue()
+    q = ctx.Queue(maxsize=cfg.queue_maxsize)   # 有界队列：满了 Actor 等待（背压）
     stop_event = ctx.Event()
 
     def publish():
@@ -222,6 +234,7 @@ def main():
 
     while not done:
         # ① 收下已送到的全部转移；还不能训练、或（wait_new_data 时）自上次迭代以来没有新转移，就阻塞等待
+        n_msgs = 0
         while True:
             # 每环境步最多 max_updates_per_env_step 轮更新（从 Warmup 结束开始计）
             cap_ok = (cfg.max_updates_per_env_step <= 0 or
@@ -239,7 +252,10 @@ def main():
                     continue
                 break
             handle(msg)
+            n_msgs += 1
             if done:
+                break
+            if not need_wait and n_msgs >= cfg.max_msgs_per_iter:   # 能训练时，一轮最多收这么多条就先去更新
                 break
         if done:
             break

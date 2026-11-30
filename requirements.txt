@@ -1,0 +1,13 @@
+# 实际跑通 v6 的环境（服务器，Python 3.12.13）。LIBERO / robosuite / LeRobot 接口随版本变化较大，建议按这里的版本装。
+torch==2.10.0          # 服务器为 2.10.0+cu128
+numpy==2.2.6
+safetensors==0.8.0
+peft==0.20.0
+transformers==5.3.0
+lerobot==0.5.1
+mujoco==3.3.2
+robosuite==1.4.0
+pillow==12.2.0
+matplotlib==3.11.0
+pytest==9.1.0
+# libero：从 LIBERO 官方仓库源码安装（无版本号），需要配置 LIBERO_CONFIG_PATH

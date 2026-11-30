@@ -86,7 +86,8 @@ def main():
     assert np.abs(d).max() <= cfg.action_scale + 1e-4
 
     # ---- buffer + 一次 learner 迭代
-    off, on = (ReplayBuffer(1000, 2, cfg.rl_image_size, 8, 7) for _ in range(2))
+    bounds = (agent.act_lo.cpu().numpy(), agent.act_hi.cpu().numpy())   # 与正式训练相同的 q01/q99 归一化空间
+    off, on = (ReplayBuffer(1000, 2, cfg.rl_image_size, 8, 7, act_bounds=bounds) for _ in range(2))
     off.add_episode(ep_b, cfg.discount)
     on.add_episode(ep_r, cfg.discount)
     rng = np.random.default_rng(0)

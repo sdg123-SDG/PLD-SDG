@@ -30,6 +30,8 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--n", type=int, default=256)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--net", choices=["pre", "online"], default="pre",
+                    help="生成 TD 下一步动作和保守项候选的残差网络：pre = Cal-QL 临时残差 Actor（v6），online = 在线残差 Actor（v5）")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     torch.manual_seed(0)
@@ -38,17 +40,18 @@ def main():
     cfgd = dict(ck["cfg"]); cfgd["device"] = "cpu"
     cfg = PLDConfig(**cfgd)
     ag = PLDAgent(cfg, NUM_VIEWS, STATE_DIM)
-    ag.load_state_dict(ck["model"]); ag.train()
+    ag.load_state_dict(ck["model"], strict=(a.net == "pre")); ag.train()   # v5 检查点没有 pre_actor
+    net = ag.pre_actor if a.net == "pre" else ag.actor
     bounds = (ag.act_lo.numpy(), ag.act_hi.numpy())
     buf = ReplayBuffer(cfg.buffer_capacity, NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim, act_bounds=bounds)
     buf.load_state_dict(dict(np.load(run / "offline_buffer.npz")))
     b = buf.sample(a.n, np.random.default_rng(0), "cpu")
-    out = {"ckpt": a.ckpt}
+    out = {"ckpt": a.ckpt, "net": a.net}
 
     with torch.no_grad():
         f, fn = ag.feats(b["images"]), ag.feats(b["next_images"])
         s, sn = b["state"], b["next_state"]
-        a_pol, _, _ = ag.residual(fn, sn, b["a_base_next"])
+        a_pol, _, _ = ag.residual(fn, sn, b["a_base_next"], net=net)
         a_base_next = ag.constrain(b["a_base_next"][:, :cfg.residual_dims], b["a_base_next"][:, cfg.residual_dims:])
         qn_pol = ag.target_critic(fn, sn, a_pol).min(0).values
         qn_base = ag.target_critic(fn, sn, a_base_next).min(0).values
@@ -69,8 +72,8 @@ def main():
     rep = lambda t: t.repeat_interleave(K, 0)
     with torch.no_grad():
         ab = rep(b["a_base"])
-        a_cur, _, _ = ag.residual(rep(f), rep(s), ab)
-        a_nxt, _, _ = ag.residual(rep(fn), rep(sn), rep(b["a_base_next"]))
+        a_cur, _, _ = ag.residual(rep(f), rep(s), ab, net=net)
+        a_nxt, _, _ = ag.residual(rep(fn), rep(sn), rep(b["a_base_next"]), net=net)
         a_nxt = torch.cat([a_nxt[..., :k], ab[..., k:].clamp(-1, 1)], -1)
         a_rand = ag.constrain(torch.rand(B * K, k) * 2 - 1, ab[..., k:])
         fK, sK = rep(f), rep(s)
@@ -94,7 +97,7 @@ def main():
     l_td = ((q - y_pol.unsqueeze(0)) ** 2).mean(-1).mean()
     g_td = torch.autograd.grad(l_td, params, retain_graph=False)
     q = ag.critic(f, s, b["action"])
-    reg, _ = ag.conservative_reg(f, fn, b, q)
+    reg, _ = ag.conservative_reg(f, fn, b, q, net=net)
     l_r = cfg.calql_alpha * reg.mean()
     g_r = torch.autograd.grad(l_r, params)
     v1 = torch.cat([x.flatten() for x in g_td]); v2 = torch.cat([x.flatten() for x in g_r])

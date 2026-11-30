@@ -1,0 +1,51 @@
+"""实验一致性检查：防止换了任务 / 模型 / 超参数后，同一输出目录里的旧文件被静默复用。
+
+  离线 buffer（offline_buffer.npz）里存一份"数据指纹"；Cal-QL 检查点里本来就存了完整 cfg。
+  加载时逐项比较，不一致就报错并列出差异。旧文件没有指纹时只给出提醒（动作归一化统计另有严格校验）。
+"""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+
+# 决定离线数据内容的配置
+DATA_KEYS = ("suite", "task_id", "base_checkpoint", "base_lora_base", "base_n_action_steps", "offline_dir",
+             "offline_success_episodes", "action_norm", "residual_dims", "rl_image_size", "camera_size",
+             "discount", "timeout_is_terminal")
+# 决定 Critic / 残差 Actor 网络结构与动作约定的配置（在线阶段加载 Cal-QL 检查点时必须一致）
+MODEL_KEYS = ("action_dim", "residual_dims", "action_norm", "action_scale", "entropy_space", "num_q",
+              "critic_hidden_layers", "actor_hidden_layers", "hidden_dim", "latent_dim", "num_spatial_features",
+              "state_embed_dim", "activation", "layer_norm", "visual_encoder", "freeze_encoder", "rl_image_size",
+              "log_std_min", "log_std_max")
+# 决定 Cal-QL 预训练结果的配置（train_pld.py 复用已有 critic_calql.pt 时必须一致）
+CALQL_KEYS = tuple(dict.fromkeys(DATA_KEYS + MODEL_KEYS + (
+    "calql_steps", "calql_alpha", "calql_n_actions", "calql_temp", "batch_size", "lr", "weight_decay", "tau",
+    "grad_clip_norm", "reward_bias", "target_entropy", "init_temperature", "seed")))
+
+
+def fingerprint(cfg_dict: dict, keys) -> dict:
+    return {k: cfg_dict.get(k) for k in keys}
+
+
+def diff(saved: dict, current: dict, keys) -> list[str]:
+    return [f"{k}: 文件={saved.get(k)!r}  当前={current.get(k)!r}" for k in keys if saved.get(k) != current.get(k)]
+
+
+def check_or_raise(saved_cfg: dict, cur_cfg: dict, keys, what: str):
+    d = diff(saved_cfg, cur_cfg, keys)
+    if d:
+        raise ValueError(f"{what} 与当前配置不一致，不能复用（换一个输出目录或删掉旧文件）：\n  " + "\n  ".join(d))
+
+
+def npz_fingerprint(cfg_dict: dict) -> np.ndarray:
+    return np.array(json.dumps(fingerprint(cfg_dict, DATA_KEYS), ensure_ascii=False))
+
+
+def check_offline_npz(d: dict, cfg_dict: dict) -> str:
+    """返回 "ok" 或 "no_fingerprint"；不一致时抛错。"""
+    if "data_fingerprint" not in d:
+        return "no_fingerprint"
+    saved = json.loads(str(d["data_fingerprint"]))
+    check_or_raise(saved, cfg_dict, DATA_KEYS, "离线 buffer（offline_buffer.npz）")
+    return "ok"

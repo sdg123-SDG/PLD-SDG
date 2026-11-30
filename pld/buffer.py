@@ -13,6 +13,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from .runcheck import npz_fingerprint
+
 
 class ReplayBuffer:
     def __init__(self, capacity: int, num_views: int, image_size: int, state_dim: int, action_dim: int,
@@ -130,7 +132,8 @@ class ReplayBuffer:
         return self.gather(self.sample_idx(n, rng), device)
 
     # ------------------------------------------------------------------ 存取
-    def state_dict(self) -> dict:
+    def state_dict(self, cfg_dict: dict | None = None) -> dict:
+        """cfg_dict 给出时附带数据指纹（pld/runcheck.py），以后加载时用于一致性检查。"""
         n = self.size
         f = self.frame_count if self.frame_count < self.frame_capacity else self.frame_capacity
         return {k: getattr(self, k)[: (f if k in ("images", "states", "frame_gen") else n)].copy()
@@ -138,7 +141,8 @@ class ReplayBuffer:
                           "action", "a_base_next", "reward", "done", "mc_return")} | {
             "meta": np.array([self.ptr, self.size, self.frame_ptr, self.frame_count, self.episodes], np.int64),
             "act_bounds": (np.concatenate([self.act_norm.lo, self.act_norm.hi]) if self.act_norm is not None
-                           else np.zeros(0, np.float32))}
+                           else np.zeros(0, np.float32))} | (
+            {"data_fingerprint": npz_fingerprint(cfg_dict)} if cfg_dict else {})
 
     def load_state_dict(self, d: dict):
         meta = d["meta"]

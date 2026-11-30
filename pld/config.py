@@ -48,6 +48,8 @@ class PLDConfig:
 
     # ---------------- 异步 Actor–Learner（train_pld_async.py） ----------------
     sync_every: int = 4                 # Learner 每完成这么多次 learner 迭代（C→C→A）就把残差 Actor 参数发布给采集进程
+    queue_maxsize: int = 4096           # Actor→Learner 队列容量（条消息）；满了 Actor 会等，防止图像在队列里积压
+    max_msgs_per_iter: int = 512        # Learner 每轮最多先收这么多条消息再做一次更新，避免一直收数据不训练
     learner_wait_new_data: bool = False # True：每次 learner 迭代前必须有新转移（没有就等）；False：不等，同一 buffer 上重新抽样继续更新，新转移到了就并入
 
     # ---------------- 在线 RL ----------------

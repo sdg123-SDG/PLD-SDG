@@ -106,6 +106,13 @@ class PLDAgent(nn.Module):
         a = self.constrain(a_base[..., :k] + self.cfg.action_scale * u, a_base[..., k:])
         return a, u, logp
 
+    @torch.no_grad()
+    def clip_frac(self, a_base, u):
+        """前 k 维里被环境边界 [−1,1] 截断的比例（被截断的维对 Actor 没有梯度）。"""
+        k = self.cfg.residual_dims
+        raw = self.to_raw(a_base[..., :k] + self.cfg.action_scale * u)
+        return float((raw.abs() > 1.0).float().mean())
+
     def _step(self, opt, loss, params):
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -167,7 +174,7 @@ class PLDAgent(nn.Module):
         cfg = self.cfg
         with torch.no_grad():
             f = self.feats(batch["images"])
-        a, _, logp = self.residual(f, batch["state"], batch["a_base"])                    # ã = a_b + ξ·tanh(z)
+        a, u, logp = self.residual(f, batch["state"], batch["a_base"])                    # ã = a_b + ξ·tanh(z)
         self.critic.requires_grad_(False)
         try:
             q = self.critic(f, batch["state"], a)
@@ -176,7 +183,8 @@ class PLDAgent(nn.Module):
         q_agg = q.min(0).values if cfg.actor_q_agg == "min" else q.mean(0)
         loss = (self.alpha.detach() * logp - q_agg).mean()
         entropy = -logp.detach().mean()
-        return loss, entropy, {"actor_loss": float(loss), "entropy": float(entropy), "actor_q": float(q_agg.mean())}
+        return loss, entropy, {"actor_loss": float(loss), "entropy": float(entropy), "actor_q": float(q_agg.mean()),
+                               "clip_frac": self.clip_frac(batch["a_base"], u)}
 
     def update_actor(self, batch):
         loss, entropy, info = self.actor_loss(batch)
@@ -258,7 +266,7 @@ class PLDAgent(nn.Module):
                 "mc_return_mean": float(batch["mc_return"].mean()), "calql_grad_norm": gn, **st}
         # ② 临时残差 Actor 的 SAC 更新（Critic 参数固定，对动作的梯度保留）
         fd = f.detach()
-        a_pi, _, logp = self.residual(fd, s, batch["a_base"], net=self.pre_actor)
+        a_pi, u_pi, logp = self.residual(fd, s, batch["a_base"], net=self.pre_actor)
         self.critic.requires_grad_(False)
         try:
             q_pi = self.critic(fd, s, a_pi).min(0).values
@@ -274,7 +282,7 @@ class PLDAgent(nn.Module):
         pa_loss.backward()
         self.pre_alpha_opt.step()
         info.update({"pre_actor_loss": float(pre_loss), "pre_actor_q": float(q_pi.mean()), "pre_entropy": float(ent),
-                     "pre_alpha": float(self.pre_log_alpha.exp())})
+                     "pre_alpha": float(self.pre_log_alpha.exp()), "pre_clip_frac": self.clip_frac(batch["a_base"], u_pi)})
         if diag:
             info["dq_da_norm"] = self.action_grad_norm(f, s, batch["action"])
         return info
@@ -283,12 +291,13 @@ class PLDAgent(nn.Module):
     def save(self, path: str, extra: dict | None = None):
         torch.save({"model": self.state_dict(), "critic_opt": self.critic_opt.state_dict(),
                     "actor_opt": self.actor_opt.state_dict(), "alpha_opt": self.alpha_opt.state_dict(),
+                    "pre_actor_opt": self.pre_actor_opt.state_dict(), "pre_alpha_opt": self.pre_alpha_opt.state_dict(),
                     "cfg": self.cfg.to_dict(), "extra": extra or {}}, path)
 
     def load(self, path: str, strict: bool = True):
         ck = torch.load(path, map_location=self.log_alpha.device, weights_only=False)
         self.load_state_dict(ck["model"], strict=strict)
-        for k in ("critic_opt", "actor_opt", "alpha_opt"):
+        for k in ("critic_opt", "actor_opt", "alpha_opt", "pre_actor_opt", "pre_alpha_opt"):
             if k in ck:
                 getattr(self, k).load_state_dict(ck[k])
         return ck.get("extra", {})

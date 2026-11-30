@@ -29,6 +29,29 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 
 所有超参数及来源注释在 `pld/config.py`，都能用命令行覆盖（字段名下划线换成短横线）。
 
+两个保守系数分开控制：`--calql-alpha`（Cal-QL 预训练）和 `--online-calql-alpha`（在线 Critic）。只关在线保守项用 `--online-calql-alpha 0`，可以复用已有的 Cal-QL 检查点；关预训练保守项要用 `--calql-alpha 0` 在**新的输出目录**里重新训练 Cal-QL。
+
+## 任务编号
+
+`--task-id` 直接传给 LIBERO 的 `get_task()`（0 起始），与 PLD 论文附录 Table 4 的 Task 编号一致，不需要加减 1：
+
+| Task | 指令（`smoke_real.py --list-tasks` 输出，与 Table 4 一致） |
+|:--|:--|
+| 1 | close the top drawer of the cabinet and put the black bowl on top of it |
+| 2 | put the black bowl in the top drawer of the cabinet |
+| 17 | stack the middle black bowl on the back black bowl |
+| 21 | turn on the stove and put the frying pan on it |
+| 33 | close the microwave |
+| 34 | put the yellow and white mug to the front of the white mug |
+| 46 | pick up the alphabet soup and put it in the basket |
+| 47 | pick up the cream cheese box and put it in the basket |
+
+## 防误用检查
+
+- 离线数据必须正好 `offline_success_episodes`（默认 50）条成功轨迹：已有文件先全部用上，不够就现场补采，补不够直接报错，不会静默进入 Cal-QL。
+- `offline_buffer.npz` 里存数据指纹（任务、π0 检查点、离线目录、动作归一化等）；`train_pld.py` 复用已有的 `critic_calql.pt`、`train_pld_async.py` 加载 `--calql-init` 时，都会和当前配置逐项比较，不一致直接报错并列出差异。
+- 异步队列有容量上限（`--queue-maxsize`，满了 Actor 等待），Learner 每轮最多先收 `--max-msgs-per-iter` 条消息再更新。
+
 ## 文件
 
 | 文件 | 内容 |
@@ -42,10 +65,13 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 | `pld/envs.py` | LIBERO 单任务环境、π0（基础权重 + LoRA adapter 合并）、smoke 用假环境 |
 | `train_pld.py` | 离线数据 → Cal-QL（也可串行跑完在线阶段） |
 | `train_pld_async.py` | Warmup + 异步在线 RL（Learner 主进程 + Actor 子进程） |
-| `collect_base_data.py` | 用 π0 采集成功轨迹 |
-| `diag_calql.py` | Cal-QL 诊断：TD 与保守项对 Q 整体平移的方向导数、梯度夹角 |
-| `smoke_real.py` | 真实 π0 + LIBERO 接口检查 |
-| `plot_fig5.py`、`plot_v5v6.py` | 画成功率曲线 |
+| `collect_base_data.py` | 用 π0 采集成功轨迹；默认读 config 里的 LoRA 设置、写到训练读取的 `offline_dir`，有任务没凑够会以非 0 退出 |
+| `pld/runcheck.py` | 数据指纹与检查点配置一致性检查 |
+| `diag_calql.py` | Cal-QL 诊断：TD 与保守项对 Q 整体平移的方向导数、梯度夹角（`--net pre` 用临时残差 Actor，即 v6；`--net online` 对应 v5） |
+| `smoke_real.py` | 真实 π0 + LIBERO 接口检查（与正式训练同一 q01/q99 动作空间）；`--list-tasks` 列出任务指令 |
+| `plot_runs.py` | 在线阶段曲线：整体成功率 vs 入库步数（不含 probing），残差接管后成功率 vs 真实交互步数（含 probing） |
+| `plot_fig5.py` | 论文 Fig. 5 风格的 8 任务网格图 |
+| `requirements.txt` | 实际跑通的依赖版本 |
 | `tests/test_pld_math.py` | 13 个单元测试 |
 
 ## 运行
@@ -73,3 +99,12 @@ python train_pld.py --fake --device cpu --resnet-weights None --action-norm none
 - LIBERO 环境与配置、离线成功轨迹（`offline_dir`）。
 
 数据、权重、训练输出都不放进仓库（见 `.gitignore`）。
+
+## 已知限制
+
+- Cal-QL 保守项是有限候选、无重要性修正的变体（见公式文档 §10），不是原版 Cal-QL 的连续动作目标。
+- 被环境边界截断的动作维对 Actor 没有梯度；日志里的 `clip_frac` / `pre_clip_frac` 是截断比例。夹爪不加残差，夹爪开合时机的错误纠正不了。
+- `env_steps`（250k 预算）不含 probing 前缀；`env_steps_all` 是真实交互步数。论文 Actor Steps 的口径没有写明。
+- 在线阶段不能断点续训：在线 buffer 不落盘，`ckpt_*.pt` 只用于评测或分析。
+- 没有独立的评测入口；训练曲线的 100 回合窗口成功率不等于独立评测成功率。
+- `torch.load(..., weights_only=False)`：只加载自己产生的检查点。
