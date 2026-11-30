@@ -17,7 +17,7 @@ DATA_KEYS = ("suite", "task_id", "base_checkpoint", "base_lora_base", "base_n_ac
 MODEL_KEYS = ("action_dim", "residual_dims", "action_norm", "action_scale", "entropy_space", "num_q",
               "critic_hidden_layers", "actor_hidden_layers", "hidden_dim", "latent_dim", "num_spatial_features",
               "state_embed_dim", "activation", "layer_norm", "visual_encoder", "freeze_encoder", "rl_image_size",
-              "log_std_min", "log_std_max")
+              "log_std_min", "log_std_max", "calql_impl")
 # 决定 Cal-QL 预训练结果的配置（train_pld.py 复用已有 critic_calql.pt 时必须一致）
 CALQL_KEYS = tuple(dict.fromkeys(DATA_KEYS + MODEL_KEYS + (
     "calql_steps", "calql_alpha", "calql_n_actions", "calql_temp", "batch_size", "lr", "weight_decay", "tau",
@@ -28,8 +28,16 @@ def fingerprint(cfg_dict: dict, keys) -> dict:
     return {k: cfg_dict.get(k) for k in keys}
 
 
+def _saved(saved: dict, k):
+    """旧检查点里没有的字段按 PLDConfig 默认值比较（新增字段不让旧检查点失效）。"""
+    if k in saved:
+        return saved[k]
+    from .config import PLDConfig
+    return getattr(PLDConfig(), k, None)
+
+
 def diff(saved: dict, current: dict, keys) -> list[str]:
-    return [f"{k}: 文件={saved.get(k)!r}  当前={current.get(k)!r}" for k in keys if saved.get(k) != current.get(k)]
+    return [f"{k}: 文件={_saved(saved, k)!r}  当前={current.get(k)!r}" for k in keys if _saved(saved, k) != current.get(k)]
 
 
 def check_or_raise(saved_cfg: dict, cur_cfg: dict, keys, what: str):

@@ -74,6 +74,11 @@ class PLDAgent(nn.Module):
         self.alpha_opt = torch.optim.AdamW([self.log_alpha], lr=cfg.lr, weight_decay=0.0)
         self.pre_actor_opt = mk(self.pre_actor.parameters())
         self.pre_alpha_opt = torch.optim.AdamW([self.pre_log_alpha], lr=cfg.lr, weight_decay=0.0)
+        if cfg.calql_impl == "official":   # 预训练用 Cal-QL 官方通用设置的独立 Adam；在线优化器（AdamW）不受影响
+            from .calql_restore_6d import init_pretrain_optimizers
+            init_pretrain_optimizers(self)
+        elif cfg.calql_impl != "v6":
+            raise ValueError(f"未知 calql_impl: {cfg.calql_impl}")
 
     # ------------------------------------------------------------------ 工具
     @property
@@ -207,6 +212,12 @@ class PLDAgent(nn.Module):
 
     # ------------------------------------------------------------------ Cal-QL 保守项（预训练与在线共用）
     def conservative_reg(self, f, f_next, batch, q_data, net=None):
+        if self.cfg.calql_impl == "official":
+            from . import calql_restore_6d
+            return calql_restore_6d.conservative_reg(self, f, f_next, batch, q_data, net=net)
+        return self._conservative_reg_v6(f, f_next, batch, q_data, net)
+
+    def _conservative_reg_v6(self, f, f_next, batch, q_data, net=None):
         """Cal-QL 保守正则（v5），三组候选各 K 个，都在当前状态 x 上评估，候选生成不回传梯度：
           随机：   前 k 维 ~ U([−1,1]^k)（归一化空间），夹爪 = 当前 a_b
           当前策略：ã  = constrain(a_b^{1:k} + ξ·tanh(z)),   z ~ π(·|x,  a_b)
@@ -243,6 +254,12 @@ class PLDAgent(nn.Module):
 
     # ------------------------------------------------------------------ Cal-QL 预训练（Step 3）
     def calql_step(self, batch, diag: bool = False):
+        if self.cfg.calql_impl == "official":
+            from . import calql_restore_6d
+            return calql_restore_6d.calql_step(self, batch, diag)
+        return self._calql_step_v6(batch, diag)
+
+    def _calql_step_v6(self, batch, diag: bool = False):
         """标准 Cal-QL（Actor-Critic）：
           ① Critic（+可训练视觉层）：TD + λ·R，TD 的下一步动作和保守项的策略候选都由临时残差 Actor π_pre,δ 生成；Polyak
           ② π_pre,δ：SAC 损失 α_pre·log π − min_i Q_i(x, ã)（Critic 固定）
@@ -292,12 +309,13 @@ class PLDAgent(nn.Module):
         torch.save({"model": self.state_dict(), "critic_opt": self.critic_opt.state_dict(),
                     "actor_opt": self.actor_opt.state_dict(), "alpha_opt": self.alpha_opt.state_dict(),
                     "pre_actor_opt": self.pre_actor_opt.state_dict(), "pre_alpha_opt": self.pre_alpha_opt.state_dict(),
+                    **({"pre_critic_opt": self.pre_critic_opt.state_dict()} if hasattr(self, "pre_critic_opt") else {}),
                     "cfg": self.cfg.to_dict(), "extra": extra or {}}, path)
 
     def load(self, path: str, strict: bool = True):
         ck = torch.load(path, map_location=self.log_alpha.device, weights_only=False)
         self.load_state_dict(ck["model"], strict=strict)
-        for k in ("critic_opt", "actor_opt", "alpha_opt", "pre_actor_opt", "pre_alpha_opt"):
-            if k in ck:
+        for k in ("critic_opt", "actor_opt", "alpha_opt", "pre_actor_opt", "pre_alpha_opt", "pre_critic_opt"):
+            if k in ck and hasattr(self, k):
                 getattr(self, k).load_state_dict(ck[k])
         return ck.get("extra", {})

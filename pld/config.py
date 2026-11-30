@@ -39,6 +39,10 @@ class PLDConfig:
     # 取尝试序号最小的 offline_success_episodes 条；不够或设为 None 则回退为训练开头现场采集。
     offline_dir: str | None = "/root/disk/Residual-RL/data/lora32_success_libero90"
     calql_steps: int = 10000            # [DOC] 预训练步数论文未给
+    calql_impl: str = "v6"              # "v6" = 有限候选、无重要性修正、LogMeanExp（v6 原始实现）；
+                                        # "official" = 按 Cal-QL 官方源码恢复（pld/calql_restore_6d.py）：原始 6D 动作坐标的重要性修正、
+                                        # 边界截断候选权重为 0、LogSumExp、预训练 TD 取 10 个候选的最大值、预训练用 Adam 且不裁剪梯度、
+                                        # 预训练温度用官方损失形式（目标熵 −6）；在线保守项也用同一实现
     calql_alpha: float = 0.5            # 预训练阶段 Cal-QL 保守系数 λ_C（与在线 online_calql_alpha 同为 0.5；论文图 14 测过 α∈{0,0.5,1}）
     calql_n_actions: int = 10           # [DOC] Cal-QL 官方默认：每个状态采 10 个候选动作
     calql_temp: float = 1.0             # [DOC] Cal-QL 官方默认 LogSumExp 温度
