@@ -1,0 +1,11 @@
+runs/
+runs_snapshot*/
+results/
+assets/
+data/
+downloads/
+__pycache__/
+*.pyc
+*.pt
+*.npz
+*.safetensors
