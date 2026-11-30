@@ -20,7 +20,7 @@ MODEL_KEYS = ("action_dim", "residual_dims", "action_norm", "action_scale", "ent
               "log_std_min", "log_std_max", "calql_impl")
 # 决定 Cal-QL 预训练结果的配置（train_pld.py 复用已有 critic_calql.pt 时必须一致）
 CALQL_KEYS = tuple(dict.fromkeys(DATA_KEYS + MODEL_KEYS + (
-    "calql_steps", "calql_alpha", "calql_n_actions", "calql_temp", "batch_size", "lr", "weight_decay", "tau",
+    "calql_steps", "calql_alpha", "calql_max_target_backup", "calql_n_actions", "calql_temp", "batch_size", "lr", "weight_decay", "tau",
     "grad_clip_norm", "reward_bias", "target_entropy", "init_temperature", "seed")))
 
 

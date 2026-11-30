@@ -119,8 +119,9 @@ def conservative_reg(self, f, f_next, batch, q_data, net=None):
 
 @torch.no_grad()
 def pretrain_target(self, f_next, batch):
-    """Original Cal-QL default max target backup; PLD online OTF unaffected."""
-    K = self.cfg.calql_n_actions
+    """Original Cal-QL default max target backup; PLD online OTF unaffected.
+    cfg.calql_max_target_backup=False -> single-candidate backup (our variant, experiment B)."""
+    K = self.cfg.calql_n_actions if getattr(self.cfg, "calql_max_target_backup", True) else 1
     B = batch['reward'].shape[0]
     rep = lambda t: t.repeat_interleave(K,0)
     a,_,_ = self.residual(rep(f_next),rep(batch['next_state']),

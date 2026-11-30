@@ -34,6 +34,7 @@ Cal-QL 有两种实现，用 `--calql-impl` 选择（在线阶段加载检查点
 
 - `v6`（默认）：有限候选、无重要性修正、LogMeanExp；预训练 TD 取 1 个候选；预训练用 AdamW（带梯度裁剪）。
 - `official`（v7）：按 Cal-QL 官方源码恢复（`pld/calql_restore_6d.py`）：在原始 6D 动作坐标里做重要性修正（随机候选在环境完整动作空间 $[-1,1]^6$ 均匀采样，加 $6\ln2$；策略候选减去执行动作的真实对数密度，截到边界的候选权重为 0）、LogSumExp、预训练 TD 取 10 个候选的最大值、预训练用 Adam（3e-4 / 1e-4 / 1e-4）且不裁剪梯度、预训练温度用官方损失形式（目标熵 −6）。在线保守项也用同一实现。
+  `--calql-max-target-backup false` 把预训练 TD 改成单候选（实验 B，我们的变体），其余与 official 相同。
   注意：残差策略只覆盖 π0 动作附近约 $5	imes10^{-6}$ 的动作空间体积，随机候选几乎不落在其中，所以这不是全动作空间积分的无偏估计；而且 Task 1 上最大值 backup 会让预训练 Q 持续发散（见 `diag_calql_official.py`）。
 
 两个保守系数分开控制：`--calql-alpha`（Cal-QL 预训练）和 `--online-calql-alpha`（在线 Critic）。只关在线保守项用 `--online-calql-alpha 0`，可以复用已有的 Cal-QL 检查点；关预训练保守项要用 `--calql-alpha 0` 在**新的输出目录**里重新训练 Cal-QL。
