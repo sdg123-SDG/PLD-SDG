@@ -120,6 +120,7 @@ def load_offline(cfg, out: Path, log, bounds) -> ReplayBuffer:
     for f in use:
         z = np.load(f)
         assert bool(z["success"]) and float(z["reward"][-1]) == 1.0, f
+        runcheck.check_episode_file(z, cfg, f)
         offline.add_episode({k: z[k] for k in keys}, cfg.discount)
     np.savez(off_path, **offline.state_dict(cfg.to_dict()))
     log.log(event="offline_from_files", dir=str(pre_dir), episodes=offline.episodes, transitions=offline.size)
@@ -159,7 +160,8 @@ def main():
     else:
         offline = load_offline(cfg, out, log, bounds)
     online = ReplayBuffer(cfg.buffer_capacity, NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim, act_bounds=bounds)
-    sample_fn = lambda: mixed_batch(offline, online, cfg.batch_size, cfg.offline_ratio, rng, dev)
+    sample_fn = lambda: mixed_batch(offline, online, cfg.batch_size, cfg.offline_ratio, rng, dev,
+                                    fill_from_offline=cfg.online_fill_from_offline)
 
     ctx = mp.get_context("spawn")
     shared = {k: v.detach().to("cpu").clone().share_memory_() for k, v in agent.actor.state_dict().items()}
@@ -194,6 +196,8 @@ def main():
     seen_at_last_iter = -1      # 上一次迭代时的 transitions_in
     wait_time = 0.0
     info: dict = {}
+    acc_sum: dict = {}          # 日志区间内各指标的累加（learner 日志记区间平均，而不是最后一次迭代的值）
+    acc_n: dict = {}
     t_log = time.time()
     done = False
 
@@ -269,15 +273,22 @@ def main():
         seen_at_last_iter = transitions_in
         info = agent.learner_iteration(sample_fn)
         learner_iters += 1
+        for k, v in info.items():
+            if isinstance(v, (int, float)) and np.isfinite(v):
+                acc_sum[k] = acc_sum.get(k, 0.0) + float(v)
+                acc_n[k] = acc_n.get(k, 0) + 1
         # ③ 每 sync_every 次迭代发布一次残差 Actor 参数
         if learner_iters % cfg.sync_every == 0:
             publish()
         if learner_iters % cfg.log_every == 0:
             now = time.time()
+            avg = {k: acc_sum[k] / acc_n[k] for k in acc_sum}
             log.log(event="learner", env_steps=int(env_steps_shared.value), learner_iters=learner_iters,
-                    online_transitions=transitions_in, policy_version=int(version.value),
-                    iters_per_sec=cfg.log_every / max(now - t_log, 1e-6), wait_frac=wait_time / max(now - t_log, 1e-6), **info)
+                    online_transitions=transitions_in, policy_version=int(version.value), warm_done=warm_done,
+                    iters_per_sec=cfg.log_every / max(now - t_log, 1e-6), wait_frac=wait_time / max(now - t_log, 1e-6),
+                    avg_over_iters=cfg.log_every, **avg)
             t_log, wait_time = now, 0.0
+            acc_sum, acc_n = {}, {}
 
     proc.join(timeout=600)
     agent.save(str(out / f"ckpt_{env_steps:07d}.pt"), {"env_steps": env_steps, "learner_iters": learner_iters})

@@ -45,6 +45,9 @@ def run_episode(env, base, cfg, episode_index: int, mode: str, agent=None, probe
         if mode == "residual" and rec:
             im, st = images[-1], states[-1]
             a = agent.act(im, st, a_b, deterministic)
+        elif getattr(cfg, "gripper_residual", False):   # v8：夹爪与残差模式用同一阈值规则转成 ±1
+            from .gripper import base_exec_np
+            a = base_exec_np(a_b)
         else:
             a = np.clip(a_b, -1.0, 1.0)
         obs, r, term, trunc, info = env.step(a)

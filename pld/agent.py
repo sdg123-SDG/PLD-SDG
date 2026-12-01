@@ -56,11 +56,21 @@ class PLDAgent(nn.Module):
         self.target_critic = copy.deepcopy(self.critic).requires_grad_(False)
         # 在线残差 Actor π_δ(·|x, a_b)：输入完整 a_b（D 维），只输出前 residual_dims 维的残差。
         # Cal-QL 期间不参与、不更新；预训练结束后保持随机初始化进入在线阶段（PLD Algorithm 1）。
-        self.actor = GaussianHead(num_views, hw, state_dim, cfg.residual_dims, D, cfg)
+        # gripper_residual=True 时再多输出 1 维夹爪 z_g（见 pld/gripper.py）
+        self.actor = GaussianHead(num_views, hw, state_dim, cfg.policy_dims(), D, cfg)
         self.log_alpha = nn.Parameter(torch.tensor(math.log(cfg.init_temperature)))
         # Cal-QL 用的临时残差 Actor π_pre,δ（与在线残差 Actor 同结构、另一套参数）及其温度；只在 Cal-QL 期间更新和使用
-        self.pre_actor = GaussianHead(num_views, hw, state_dim, cfg.residual_dims, D, cfg)
+        self.pre_actor = GaussianHead(num_views, hw, state_dim, cfg.policy_dims(), D, cfg)
         self.pre_log_alpha = nn.Parameter(torch.tensor(math.log(cfg.init_temperature)))
+        if cfg.gripper_residual:
+            if cfg.calql_impl != "official" or cfg.residual_dims != 6 or D != 7:
+                raise ValueError("gripper_residual 只支持 calql_impl=official、6 维机械臂 + 1 维夹爪")
+            for net in (self.actor, self.pre_actor):   # 夹爪维：μ_g 初值 0、log σ_g 初值 gripper_init_log_std（权重行置 0，仍可训练）
+                with torch.no_grad():
+                    net.mu.weight[-1].zero_(); net.mu.bias[-1].zero_()
+                    net.log_std.weight[-1].zero_(); net.log_std.bias[-1].fill_(cfg.gripper_init_log_std)
+            self.log_alpha_g = nn.Parameter(torch.tensor(math.log(cfg.gripper_init_temperature)))
+            self.pre_log_alpha_g = nn.Parameter(torch.tensor(math.log(cfg.gripper_init_temperature)))
         # 前 k 维的归一化统计（π_b 训练数据的 q01 / q99），见 pld/action_space.py
         from .action_space import load_action_bounds
         lo, hi = load_action_bounds(cfg)
@@ -74,6 +84,8 @@ class PLDAgent(nn.Module):
         self.alpha_opt = torch.optim.AdamW([self.log_alpha], lr=cfg.lr, weight_decay=0.0)
         self.pre_actor_opt = mk(self.pre_actor.parameters())
         self.pre_alpha_opt = torch.optim.AdamW([self.pre_log_alpha], lr=cfg.lr, weight_decay=0.0)
+        if cfg.gripper_residual:
+            self.alpha_g_opt = torch.optim.AdamW([self.log_alpha_g], lr=cfg.lr, weight_decay=0.0)
         if cfg.calql_impl == "official":   # 预训练用 Cal-QL 官方通用设置的独立 Adam；在线优化器（AdamW）不受影响
             from .calql_restore_6d import init_pretrain_optimizers
             init_pretrain_optimizers(self)
@@ -100,15 +112,30 @@ class PLDAgent(nn.Module):
         raw = self.to_raw(arm_norm).clamp(-1.0, 1.0)
         return torch.cat([self.to_norm(raw), grip.clamp(-1.0, 1.0)], -1)
 
-    def residual(self, feats, state, a_base, deterministic=False, net=None):
+    @property
+    def alpha_g(self):
+        return self.log_alpha_g.exp()
+
+    def residual(self, feats, state, a_base, deterministic=False, net=None, return_grip=False):
         """a_base 为 S 空间基础动作。返回 (ã ∈ S, u, log π)：
-        ã = constrain(a_b^{1:k} + ξ·tanh(z), a_b^{k+1:})；log π 按 entropy_space 定义（默认 u 空间）。
+        ã = constrain(a_b^{1:k} + ξ·tanh(z), a_b^{k+1:})；log π 按 entropy_space 定义（默认 u 空间），只含机械臂 k 维。
+        gripper_residual=True 时 ã 的夹爪为按策略采样的执行命令 ±1（pld/gripper.py）；
+        return_grip=True 时再返回 (log p_close, log p_open)（对策略参数可微），否则不返回。
         net：用哪个残差网络，默认在线残差 Actor；Cal-QL 里传 self.pre_actor。"""
+        from . import gripper as G
+        cfg = self.cfg
         mu, log_std = (net or self.actor)(feats, state, a_base)
-        log_scale = math.log(self.cfg.action_scale) if self.cfg.entropy_space == "residual" else 0.0
-        k = self.cfg.residual_dims
-        u, logp = tanh_gaussian_sample(mu, log_std, deterministic, log_scale)
-        a = self.constrain(a_base[..., :k] + self.cfg.action_scale * u, a_base[..., k:])
+        log_scale = math.log(cfg.action_scale) if cfg.entropy_space == "residual" else 0.0
+        k = cfg.residual_dims
+        u, logp = tanh_gaussian_sample(mu[..., :k], log_std[..., :k], deterministic, log_scale)
+        if not cfg.gripper_residual:
+            a = self.constrain(a_base[..., :k] + cfg.action_scale * u, a_base[..., k:])
+            return (a, u, logp, None) if return_grip else (a, u, logp)
+        g_b = a_base[..., k]
+        g = G.sample_exec(g_b, mu[..., k], log_std[..., k], cfg.gripper_scale, deterministic)
+        a = self.constrain(a_base[..., :k] + cfg.action_scale * u, g.unsqueeze(-1))
+        if return_grip:
+            return a, u, logp, G.log_probs(g_b, mu[..., k], log_std[..., k], cfg.gripper_scale)
         return a, u, logp
 
     @torch.no_grad()
@@ -157,6 +184,15 @@ class PLDAgent(nn.Module):
         q = self.critic(f, batch["state"], batch["action"])                               # Q_i(x, ā)
         td = ((q - y.unsqueeze(0)) ** 2).mean(-1)                                         # (num_q,) 每个 Critic 的 TD MSE
         info = {"q_mean": float(q.mean()), "y_mean": float(y.mean()), "td_loss": float(td.mean())}
+        if "is_online" in batch:   # 离线 / 在线两部分分开统计
+            with torch.no_grad():
+                qd = q.detach()
+                for tag, m in (("off", batch["is_online"] < 0.5), ("on", batch["is_online"] > 0.5)):
+                    if bool(m.any()):
+                        info.update({f"q_{tag}": float(qd[:, m].mean()), f"y_{tag}": float(y[m].mean()),
+                                     f"td_{tag}": float(((qd[:, m] - y[m].unsqueeze(0)) ** 2).mean()),
+                                     f"q1q2_{tag}": float((qd[0, m] - qd[-1, m]).abs().mean()),
+                                     f"mc_{tag}": float(batch["mc_return"][m].mean()), f"n_{tag}": int(m.sum())})
         if cfg.online_calql_alpha > 0:
             # 在线也保留 Cal-QL 保守项：L_Q = mean_i(L_TD,i + λ·R_i)；在线样本的校准值 G=0（buffer 里在线 mc_return 记 0）
             reg, st = self.conservative_reg(f, f_next, batch, q)
@@ -175,24 +211,48 @@ class PLDAgent(nn.Module):
         return info
 
     # ------------------------------------------------------------------ 在线：Actor + 温度（Step 8）
-    def actor_loss(self, batch):
+    def policy_objective(self, f, s, a_base, net, alpha, alpha_g=None):
+        """残差 Actor 的 SAC 目标（Critic 参数固定，对动作的梯度保留）。返回 (loss, log π_arm, H_g 或 None, u, info)。
+        6 维：L = mean[α·log π − agg_i Q_i(x, ã)]
+        夹爪混合残差：L = mean[α·log π_arm − α_g·H(p) − (p_c·Q(x,[ã_arm,+1]) + p_o·Q(x,[ã_arm,−1]))]，
+          Q 都先对两个 Critic 取 agg（默认 min），p_c/p_o 为精确越阈概率，H 为 Bernoulli 熵。"""
+        from . import gripper as G
         cfg = self.cfg
-        with torch.no_grad():
-            f = self.feats(batch["images"])
-        a, u, logp = self.residual(f, batch["state"], batch["a_base"])                    # ã = a_b + ξ·tanh(z)
+        agg = (lambda q: q.min(0).values) if cfg.actor_q_agg == "min" else (lambda q: q.mean(0))
+        a, u, logp, grip = self.residual(f, s, a_base, net=net, return_grip=True)
         self.critic.requires_grad_(False)
         try:
-            q = self.critic(f, batch["state"], a)
+            if grip is None:
+                q = agg(self.critic(f, s, a))
+                return (alpha * logp - q).mean(), logp, None, u, {"actor_q": float(q.mean())}
+            k = cfg.residual_dims
+            arm = a[..., :k]
+            q_close = agg(self.critic(f, s, torch.cat([arm, torch.full_like(arm[..., :1], G.CLOSE)], -1)))
+            q_open = agg(self.critic(f, s, torch.cat([arm, torch.full_like(arm[..., :1], G.OPEN)], -1)))
         finally:
             self.critic.requires_grad_(True)
-        q_agg = q.min(0).values if cfg.actor_q_agg == "min" else q.mean(0)
-        loss = (self.alpha.detach() * logp - q_agg).mean()
+        lc, lo = grip
+        H = G.bernoulli_entropy(lc, lo)
+        q = lc.exp() * q_close + lo.exp() * q_open
+        loss = (alpha * logp - alpha_g * H - q).mean()
+        with torch.no_grad():
+            info = {"actor_q": float(q.mean()), "grip_entropy": float(H.mean()),
+                    "grip_p_close": float(lc.exp().mean()),
+                    "grip_flip_prob": float(G.flip_prob(a_base[..., k], lc, lo).mean()),
+                    "grip_q_close_minus_open": float((q_close - q_open).mean())}
+        return loss, logp, H, u, info
+
+    def actor_loss(self, batch):
+        with torch.no_grad():
+            f = self.feats(batch["images"])
+        alpha_g = self.alpha_g.detach() if self.cfg.gripper_residual else None
+        loss, logp, H, u, info = self.policy_objective(f, batch["state"], batch["a_base"], None, self.alpha.detach(), alpha_g)
         entropy = -logp.detach().mean()
-        return loss, entropy, {"actor_loss": float(loss), "entropy": float(entropy), "actor_q": float(q_agg.mean()),
-                               "clip_frac": self.clip_frac(batch["a_base"], u)}
+        info.update({"actor_loss": float(loss), "entropy": float(entropy), "clip_frac": self.clip_frac(batch["a_base"], u)})
+        return loss, entropy, (None if H is None else H.detach().mean()), info
 
     def update_actor(self, batch):
-        loss, entropy, info = self.actor_loss(batch)
+        loss, entropy, grip_entropy, info = self.actor_loss(batch)
         info["actor_grad_norm"] = self._step(self.actor_opt, loss, self.actor.parameters())
         # 温度：L_α = α · sg(Ĥ − H_target)
         alpha_loss = self.alpha * (entropy - self.cfg.resolved_target_entropy())
@@ -200,13 +260,18 @@ class PLDAgent(nn.Module):
         alpha_loss.backward()
         self.alpha_opt.step()
         info["alpha"] = float(self.alpha)
+        if grip_entropy is not None:   # 夹爪温度：L_αg = α_g · sg(H_g − H̄_g)
+            ag_loss = self.alpha_g * (grip_entropy - self.cfg.gripper_target_entropy)
+            self.alpha_g_opt.zero_grad(set_to_none=True)
+            ag_loss.backward()
+            self.alpha_g_opt.step()
+            info["alpha_g"] = float(self.alpha_g)
         return info
 
     def learner_iteration(self, sample_fn):
         """一次 learner 迭代：Critic 更新 critic_actor_ratio 次（每次新 batch），Actor+温度 1 次。"""
-        info = {}
-        for _ in range(self.cfg.critic_actor_ratio):
-            info.update(self.update_critic(sample_fn()))
+        crit = [self.update_critic(sample_fn()) for _ in range(self.cfg.critic_actor_ratio)]
+        info = {k: sum(c[k] for c in crit if k in c) / sum(k in c for c in crit) for k in set().union(*crit)}  # 各次 Critic 更新取平均
         info.update(self.update_actor(sample_fn()))
         return info
 
@@ -309,13 +374,15 @@ class PLDAgent(nn.Module):
         torch.save({"model": self.state_dict(), "critic_opt": self.critic_opt.state_dict(),
                     "actor_opt": self.actor_opt.state_dict(), "alpha_opt": self.alpha_opt.state_dict(),
                     "pre_actor_opt": self.pre_actor_opt.state_dict(), "pre_alpha_opt": self.pre_alpha_opt.state_dict(),
-                    **({"pre_critic_opt": self.pre_critic_opt.state_dict()} if hasattr(self, "pre_critic_opt") else {}),
+                    **{k: getattr(self, k).state_dict() for k in ("pre_critic_opt", "alpha_g_opt", "pre_alpha_g_opt")
+                       if hasattr(self, k)},
                     "cfg": self.cfg.to_dict(), "extra": extra or {}}, path)
 
     def load(self, path: str, strict: bool = True):
         ck = torch.load(path, map_location=self.log_alpha.device, weights_only=False)
         self.load_state_dict(ck["model"], strict=strict)
-        for k in ("critic_opt", "actor_opt", "alpha_opt", "pre_actor_opt", "pre_alpha_opt", "pre_critic_opt"):
+        for k in ("critic_opt", "actor_opt", "alpha_opt", "pre_actor_opt", "pre_alpha_opt", "pre_critic_opt",
+                  "alpha_g_opt", "pre_alpha_g_opt"):
             if k in ck and hasattr(self, k):
                 getattr(self, k).load_state_dict(ck[k])
         return ck.get("extra", {})
