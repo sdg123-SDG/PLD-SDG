@@ -192,7 +192,8 @@ def main():
     transitions_in = 0          # 在线 buffer 累计收到的转移数
     ep_idx: list[int] = []      # 当前回合已写入在线 buffer 的转移位置（回合结束时回填 G）
     warm_done = cfg.warmup_episodes <= 0
-    warm_end_steps = 0          # Warmup 结束时的环境步数（更新次数上限从这里开始计）
+    warm_end_steps = 0          # Warmup 结束时的环境步数
+    warm_end_learner_iters = 0  # Warmup 结束时的更新次数
     seen_at_last_iter = -1      # 上一次迭代时的 transitions_in
     wait_time = 0.0
     info: dict = {}
@@ -202,7 +203,8 @@ def main():
     done = False
 
     def handle(msg):
-        nonlocal done, env_steps, last_save, transitions_in, warm_done, warm_end_steps, ep_idx
+        nonlocal done, env_steps, last_save, transitions_in, ep_idx
+        nonlocal warm_done, warm_end_steps, warm_end_learner_iters
         kind, body = msg
         if kind == "error":
             raise RuntimeError("Actor 进程出错：\n" + body)
@@ -223,7 +225,9 @@ def main():
             ep_idx = []
             env_steps = body["env_steps"]
             if not warm_done and body["episode"] >= cfg.warmup_episodes:
-                warm_done, warm_end_steps = True, env_steps
+                warm_done = True
+                warm_end_steps = env_steps
+                warm_end_learner_iters = learner_iters
                 log.log(event="warmup_done", env_steps=env_steps, episodes=body["episode"], online_size=online.size)
             window.append(float(body["success"]))
             window_rl.append(float(body["success"] and not body["probe_success"]))
@@ -246,11 +250,15 @@ def main():
         # ① 收下已送到的全部转移；还不能训练、或（wait_new_data 时）自上次迭代以来没有新转移，就阻塞等待
         n_msgs = 0
         while True:
-            # 每环境步最多 max_updates_per_env_step 轮更新（从 Warmup 结束开始计）
+            # Warmup 结束时同时切换环境步数和更新次数的计数基准。
+            steps_since_boundary = env_steps_shared.value - warm_end_steps
+            iters_since_boundary = learner_iters - warm_end_learner_iters
             cap_ok = (cfg.max_updates_per_env_step <= 0 or
-                      learner_iters < cfg.max_updates_per_env_step * (env_steps_shared.value - warm_end_steps))
+                      iters_since_boundary < cfg.max_updates_per_env_step * steps_since_boundary)
             need_wait = (online.size < cfg.learner_start or not (warm_done or cfg.learner_during_warmup) or not cap_ok
                          or (cfg.learner_wait_new_data and transitions_in == seen_at_last_iter))
+            if not need_wait and n_msgs >= cfg.max_msgs_per_iter:
+                break
             try:
                 t0 = time.time()
                 msg = q.get(timeout=1.0) if need_wait else q.get_nowait()
@@ -264,8 +272,6 @@ def main():
             handle(msg)
             n_msgs += 1
             if done:
-                break
-            if not need_wait and n_msgs >= cfg.max_msgs_per_iter:   # 能训练时，一轮最多收这么多条就先去更新
                 break
         if done:
             break
