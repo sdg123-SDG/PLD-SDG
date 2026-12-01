@@ -38,8 +38,8 @@ class PLDConfig:
     # 已采集好的基础策略成功轨迹目录（collect_base_data.py 的输出，task_XX/ep_*.npz）。该任务目录里有足够条数就直接读，
     # 取尝试序号最小的 offline_success_episodes 条；不够或设为 None 则回退为训练开头现场采集。
     offline_dir: str | None = "/root/disk/Residual-RL/data/lora32_success_libero90"
-    calql_steps: int = 10000            # [DOC] 预训练步数论文未给
-    calql_impl: str = "v6"              # "v6" = 有限候选、无重要性修正、LogMeanExp（v6 原始实现）；
+    calql_steps: int = 20000            # [DOC] 预训练步数论文未给；v6 / v7 都用 20000
+    calql_impl: str = "official"        # 默认 v7："official" 见下；"v6" = 有限候选、无重要性修正、LogMeanExp（v6 原始实现）；
                                         # "official" = 按 Cal-QL 官方源码恢复（pld/calql_restore_6d.py）：原始 6D 动作坐标的重要性修正、
                                         # 边界截断候选权重为 0、LogSumExp、预训练 TD 取 10 个候选的最大值、预训练用 Adam 且不裁剪梯度、
                                         # 预训练温度用官方损失形式（目标熵 −6）；在线保守项也用同一实现

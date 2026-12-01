@@ -28,10 +28,16 @@ def fingerprint(cfg_dict: dict, keys) -> dict:
     return {k: cfg_dict.get(k) for k in keys}
 
 
+# 字段加入前的旧检查点实际使用的值（与当前默认值不同的才需要列在这里）
+LEGACY_VALUES = {"calql_impl": "v6"}
+
+
 def _saved(saved: dict, k):
-    """旧检查点里没有的字段按 PLDConfig 默认值比较（新增字段不让旧检查点失效）。"""
+    """旧检查点里没有的字段：先按加入该字段前的实际取值，否则按 PLDConfig 默认值比较。"""
     if k in saved:
         return saved[k]
+    if k in LEGACY_VALUES:
+        return LEGACY_VALUES[k]
     from .config import PLDConfig
     return getattr(PLDConfig(), k, None)
 

@@ -1,9 +1,9 @@
 # PLD-SDG
 
-PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复现，v6 版本。
+PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复现，当前默认配置为 v7。
 不使用 PLD 作者仓库；基础策略是 LIBERO-90 上 LoRA 微调的 π0（LeRobot）。
 
-全部公式（与代码逐项对应）见 [docs/PLD_第一阶段_代码公式全流程_v6.md](docs/PLD_第一阶段_代码公式全流程_v6.md)。
+全部公式（与代码逐项对应）见 [docs/PLD_第一阶段_代码公式全流程_v7.md](docs/PLD_第一阶段_代码公式全流程_v7.md)；v6 的版本见 [docs/PLD_第一阶段_代码公式全流程_v6.md](docs/PLD_第一阶段_代码公式全流程_v6.md)。
 
 ## 流程
 
@@ -12,30 +12,36 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 3. **Warmup**：100 个完整回合只用 π0 采集，成功与失败都进在线 buffer，不做任何梯度更新。
 4. **在线 RL**（`train_pld_async.py`，异步）：Actor 进程负责 π0 + 残差交互，Learner 进程负责更新。在线残差 Actor 随机初始化，在线温度从 1.0 开始；保留 Cal-QL 的 Critic 和 Target Critic。
 
-## v6 的主要设置
+## v7 的主要设置（默认）
 
 | 项 | 设置 |
 |:--|:--|
 | 残差维数 | 前 6 维（位置、旋转）；夹爪直接用 π0 的值 |
 | 残差空间 | π0 训练数据的 q01/q99 归一化空间：$\bar a=\mathrm{clip}(\mathcal N^{-1}(\mathcal N(a_b)+\xi u),-1,1)$，$\xi=0.5$ |
 | 熵 | 定义在 $u=\tanh z$ 空间，目标熵 $-3$ |
-| TD 目标 | $y=r+\gamma(1-d)\min_i Q'_i(x^+,\tilde a^+)$，不含熵项 |
+| TD 目标 | 在线：$y=r+\gamma(1-d)\min_i Q'_i(x^+,\tilde a^+)$，单候选、不含熵项。Cal-QL 预训练：10 个候选取 $\max_m\min_i Q'_i$（官方默认） |
 | 超时 | 400 步未成功按失败终止（$d=1$） |
-| Cal-QL 保守项 | 三组候选（6 维随机 / 当前策略 / 下一策略，各 10 个），策略候选用 $\max(Q,G)$ 校准，无重要性修正，LogMeanExp；预训练与在线系数都是 0.5（`--online-calql-alpha 0` 可关掉在线保守项） |
+| Cal-QL 保守项 | 三组候选（原始动作空间 6 维随机 / 当前策略 / 下一策略，各 10 个），策略候选用 $\max(Q,G)$ 校准；重要性修正（随机 $+6\ln2$，策略减去执行动作的原始 6D 对数密度，截到边界的权重为 0）；LogSumExp；预训练与在线系数都是 0.5 |
+| Cal-QL 预训练 | 20000 步；Critic、临时残差 Actor、温度用独立 Adam（3e-4 / 1e-4 / 1e-4），不裁剪梯度，同一组参数上算梯度后一起更新；温度用官方损失形式，目标熵 −6 |
 | 校准下界 $G$ | 离线：成功轨迹的 MC 回报。在线：回合结束时回填真实 MC 回报（成功回合 $G_t=\gamma^{T-1-t}$，失败 / 超时回合为 0；`--online-mc-calibration false` 回到在线一律 $G=0$ 的 v6 原始做法） |
 | 采样 | 每次更新 128 离线 + 128 在线，Critic : Actor = 2 : 1，每次 Critic 更新后 Polyak（τ = 0.005） |
 | 异步 | Learner 每 4 轮迭代向 Actor 进程同步一次参数；更新轮数 ≤ 4 × Warmup 后的环境步数 |
 | Probing | 在线回合前 $p\sim U\{0,\dots,160\}$ 步只用 π0，不入库、不计入 250k 预算 |
-| 其余 | Table 5：batch 256、buffer 250k、γ 0.99、lr 3e-4、AdamW、梯度裁剪 1.0、ResNetV1-10（冻结骨干）、隐藏/潜在维 256、Tanh、LayerNorm |
+| 其余（在线阶段） | Table 5：batch 256、buffer 250k、γ 0.99、lr 3e-4、AdamW、梯度裁剪 1.0、ResNetV1-10（冻结骨干）、隐藏/潜在维 256、Tanh、LayerNorm |
 
 所有超参数及来源注释在 `pld/config.py`，都能用命令行覆盖（字段名下划线换成短横线）。
 
-Cal-QL 有两种实现，用 `--calql-impl` 选择（在线阶段加载检查点时会检查两边一致）：
+三个版本都在同一份代码里，用开关切换（在线阶段加载 Cal-QL 检查点时会检查实现一致）：
 
-- `v6`（默认）：有限候选、无重要性修正、LogMeanExp；预训练 TD 取 1 个候选；预训练用 AdamW（带梯度裁剪）。
-- `official`（v7）：按 Cal-QL 官方源码恢复（`pld/calql_restore_6d.py`）：在原始 6D 动作坐标里做重要性修正（随机候选在环境完整动作空间 $[-1,1]^6$ 均匀采样，加 $6\ln2$；策略候选减去执行动作的真实对数密度，截到边界的候选权重为 0）、LogSumExp、预训练 TD 取 10 个候选的最大值、预训练用 Adam（3e-4 / 1e-4 / 1e-4）且不裁剪梯度、预训练温度用官方损失形式（目标熵 −6）。在线保守项也用同一实现。
-  `--calql-max-target-backup false` 把预训练 TD 改成单候选（实验 B，我们的变体），其余与 official 相同。
-  注意：残差策略只覆盖 π0 动作附近约 $5	imes10^{-6}$ 的动作空间体积，随机候选几乎不落在其中，所以这不是全动作空间积分的无偏估计；而且 Task 1 上最大值 backup 会让预训练 Q 持续发散（见 `diag_calql_official.py`）。
+| 版本 | 参数 | Cal-QL 实现 |
+|:--|:--|:--|
+| **v7（默认）** | 无需额外参数 | `official`：按 Cal-QL 官方源码恢复（`pld/calql_restore_6d.py`），预训练 TD 取 10 个候选的最大值 |
+| v7b | `--calql-max-target-backup false` | 同 v7，但预训练 TD 只取 1 个候选（我们的变体） |
+| v6 | `--calql-impl v6` | 有限候选、无重要性修正、LogMeanExp；预训练 TD 取 1 个候选；预训练用 AdamW（带梯度裁剪） |
+
+另：`--online-mc-calibration false` 回到在线一律 $G=0$（v6 最早那一轮的做法）。
+
+注意：残差策略只覆盖 π0 动作附近约 $5\times10^{-6}$ 的动作空间体积，随机候选几乎不落在其中，所以 v7 的保守项不是全动作空间积分的无偏估计；Task 1 上 v7 的最大值 backup 会让预训练 Q 持续升高（20000 步时约 23，真实回报约 0.42），但进入在线阶段后很快回落（见 `diag_calql_official.py`、`plot_q.py`）。
 
 两个保守系数分开控制：`--calql-alpha`（Cal-QL 预训练）和 `--online-calql-alpha`（在线 Critic）。只关在线保守项用 `--online-calql-alpha 0`，可以复用已有的 Cal-QL 检查点；关预训练保守项要用 `--calql-alpha 0` 在**新的输出目录**里重新训练 Cal-QL。
 
@@ -90,13 +96,15 @@ Cal-QL 有两种实现，用 `--calql-impl` 选择（在线阶段加载检查点
 ## 运行
 
 ```bash
-# Cal-QL 预训练（20000 步，存 1k/5k/10k/15k/20k）
-python -u train_pld.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v6/calql_task1 \
-    --device cuda --calql-steps 20000 --calql-save-steps 1000,5000,10000,15000,20000 --stop-after calql
+# Cal-QL 预训练（v7 默认，20000 步，存 1k/5k/10k/15k/20k）
+python -u train_pld.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v7/calql_task1 \
+    --device cuda --calql-save-steps 1000,5000,10000,15000,20000 --stop-after calql
 
 # 在线阶段（异步）
-python -u train_pld_async.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v6/task1_seed0 \
-    --device cuda --calql-init runs/v6/calql_task1/critic_calql.pt
+python -u train_pld_async.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v7/task1_seed0 \
+    --device cuda --calql-init runs/v7/calql_task1/critic_calql.pt
+
+# v6：两条命令都加 --calql-impl v6；v7b：都加 --calql-max-target-backup false
 
 # 不用 GPU 的冒烟测试
 python train_pld.py --fake --device cpu --resnet-weights None --action-norm none --batch-size 32 \
