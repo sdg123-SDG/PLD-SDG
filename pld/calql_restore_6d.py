@@ -49,17 +49,29 @@ def policy_candidates(agent, net, f, s, ab):
     k = agent.cfg.residual_dims
     if k != 6 or ab.shape[-1] != 7:
         raise ValueError('Expected six arm dims and one unchanged gripper')
-    mu, log_std = net(f, s, ab)
+    mu_all, ls_all = net(f, s, ab)
+    mu, log_std = mu_all[..., :k], ls_all[..., :k]
     z = mu + log_std.exp()*torch.randn_like(mu)
     u = z.tanh()
     xi = agent.cfg.action_scale
     arm = ab[..., :k] + xi*u
     v = agent.to_raw(arm)
-    a = agent.constrain(arm, ab[..., k:])
+    grip = ab[..., k:]
+    if agent.cfg.gripper_residual:
+        # v8 混合动作：夹爪按策略采样执行命令 ±1，其概率（对计数测度）乘进动作概率
+        from . import gripper as G
+        g_b = ab[..., k]
+        g = G.sample_exec(g_b, mu_all[..., k], ls_all[..., k], agent.cfg.gripper_scale)
+        lc, lo = G.log_probs(g_b, mu_all[..., k], ls_all[..., k], agent.cfg.gripper_scale)
+        log_pg = torch.where(g > 0, lc, lo).double()
+        grip = g.unsqueeze(-1)
+    a = agent.constrain(arm, grip)
     c = xi*(agent.act_hi-agent.act_lo)/2
     b_raw = agent.to_raw(ab[..., :k])
     log_density, log_mixed, interior = raw_action_logprob(
         mu, log_std, z, b_raw, c, preclip_raw=v)
+    if agent.cfg.gripper_residual:
+        log_density, log_mixed = log_density + log_pg, log_mixed + log_pg
     # dLebesgue/d(mixed measure) = 0 on boundary faces.
     log_weight = torch.where(interior, -log_density, -torch.inf)
     return a, log_weight, log_mixed, interior
@@ -96,11 +108,18 @@ def conservative_reg(self, f, f_next, batch, q_data, net=None):
         a_next, wn, _, inext = policy_candidates(self, net, rep(f_next), rep(sn), ab_next)
         # All Q evaluations at current state, with current gripper, as in PLD-SDG.
         # Terminal ab_next=0 is the repository's explicit placeholder proposal.
-        a_next = torch.cat((a_next[..., :k], ab[..., k:].clamp(-1,1)), -1)
+        # v8 夹爪混合残差：夹爪也是策略的一部分，下一策略候选保留它自己采样的夹爪（权重已含其概率）
+        if not self.cfg.gripper_residual:
+            a_next = torch.cat((a_next[..., :k], ab[..., k:].clamp(-1,1)), -1)
         # Uniform over the entire feasible RAW arm domain, not q01/q99 box.
         raw_r = 2*torch.rand_like(ab[..., :k])-1
-        a_rand = torch.cat((self.to_norm(raw_r), ab[..., k:].clamp(-1,1)), -1)
-        wr = torch.full((B,K), k*math.log(2), device=f.device, dtype=f.dtype)
+        if self.cfg.gripper_residual:   # 夹爪 {−1,+1} 等概率：参考测度 = 6 维 Lebesgue × 计数，均匀密度 2^-6 · 1/2
+            g_r = torch.randint(0, 2, ab[..., k:].shape, device=f.device).to(ab.dtype)*2-1
+            a_rand = torch.cat((self.to_norm(raw_r), g_r), -1)
+            wr = torch.full((B,K), (k+1)*math.log(2), device=f.device, dtype=f.dtype)
+        else:
+            a_rand = torch.cat((self.to_norm(raw_r), ab[..., k:].clamp(-1,1)), -1)
+            wr = torch.full((B,K), k*math.log(2), device=f.device, dtype=f.dtype)
     fK,sK = rep(f),rep(s)
     qr = self.critic(fK,sK,a_rand).reshape(-1,B,K)
     qc = self.critic(fK,sK,a_cur).reshape(-1,B,K)
@@ -140,6 +159,8 @@ def init_pretrain_optimizers(self):
     self.pre_critic_opt = torch.optim.Adam(self.critic.parameters(), lr=3e-4)
     self.pre_actor_opt = torch.optim.Adam(self.pre_actor.parameters(), lr=1e-4)
     self.pre_alpha_opt = torch.optim.Adam([self.pre_log_alpha], lr=1e-4)
+    if self.cfg.gripper_residual:
+        self.pre_alpha_g_opt = torch.optim.Adam([self.pre_log_alpha_g], lr=1e-4)
 
 
 def _grad_norm(params):
@@ -165,18 +186,20 @@ def calql_step(self, batch, diag=False):
     td = (q-y.unsqueeze(0)).square().mean(-1)
     reg, st = conservative_reg(self,f,fn,batch,q,net=self.pre_actor)
     qloss = td + cfg.calql_alpha*reg
-    a,u,logp_u = self.residual(f,s,batch['a_base'],net=self.pre_actor)
-    self.critic.requires_grad_(False)
-    try:
-        qpi = self.critic(f,s,a).min(0).values
-    finally:
-        self.critic.requires_grad_(True)
     alpha = self.pre_log_alpha.exp()
-    pi_loss = (alpha.detach()*logp_u-qpi).mean()
+    grip = cfg.gripper_residual
+    alpha_g = self.pre_log_alpha_g.exp() if grip else None
+    # 与在线相同的残差 Actor 目标（夹爪混合残差时为 p_c·Q(关)+p_o·Q(开) 与 Bernoulli 熵）；Critic 固定
+    pi_loss, logp_u, H_g, u, pinfo = self.policy_objective(
+        f, s, batch['a_base'], self.pre_actor, alpha.detach(), None if alpha_g is None else alpha_g.detach())
+    qpi = torch.tensor(pinfo['actor_q'])
     # Generic official main entrypoint sets target entropy to minus action dim.
     target_entropy = -float(cfg.residual_dims)
     alpha_loss = -(self.pre_log_alpha*(logp_u.detach()+target_entropy)).mean()
     opts = (self.pre_critic_opt,self.pre_actor_opt,self.pre_alpha_opt)
+    if grip:   # 夹爪温度（与在线同形式）：α_g·sg(H_g − H̄_g)
+        alpha_loss = alpha_loss + alpha_g*(H_g.detach().mean()-cfg.gripper_target_entropy)
+        opts = opts + (self.pre_alpha_g_opt,)
     for opt in opts:
         opt.zero_grad(set_to_none=True)
     # Original independent Q optimizer gradients: do not divide by num_q.
@@ -194,7 +217,9 @@ def calql_step(self, batch, diag=False):
             'calql_grad_norm':qgn, 'pre_actor_grad_norm':pgn,
             'pre_actor_loss':float(pi_loss.detach()), 'pre_actor_q':float(qpi.detach().mean()),
             'pre_entropy':float(-logp_u.detach().mean()), 'pre_alpha':float(self.pre_log_alpha.exp().detach()),
-            'pre_clip_frac':self.clip_frac(batch['a_base'],u.detach()), **st}
+            'pre_clip_frac':self.clip_frac(batch['a_base'],u.detach()), **st,
+            **({'pre_alpha_g':float(alpha_g.detach()), 'pre_grip_entropy':pinfo['grip_entropy'],
+                'pre_grip_flip_prob':pinfo['grip_flip_prob']} if grip else {})}
     if diag:
         info['dq_da_norm'] = self.action_grad_norm(f,s,batch['action'])
     return info

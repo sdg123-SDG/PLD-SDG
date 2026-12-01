@@ -62,7 +62,9 @@ class PLDConfig:
     warmup_episodes: int = 100          # [T5] Warmup episodes = 100，期间只用 π_b 采集
     probe_max_frac: float = 0.4         # [DOC] base-policy probing 最长前缀占回合上限的比例（图 4 最大 40%）
     probe_during_warmup: bool = False   # [DOC] warmup 期间不做 probing
-    learner_start: int = 128            # [DOC] 在线 buffer 至少有这么多条才开始梯度更新
+    learner_start: int = 128            # [DOC] 在线 buffer 至少有这么多条才开始梯度更新（v8 用 1：Warmup 一开始就学习）
+    online_fill_from_offline: bool = False  # v8：在线 buffer 不足 batch 的在线份额（128）时，不足部分从离线 buffer 补齐，总数仍为 batch_size
+                                            # （在线部分不放回抽样）；False = 在线份额总是从在线 buffer 有放回抽满
     learner_during_warmup: bool = False # Warmup 期间是否做梯度更新；False = Warmup 期间所有网络都不更新
     max_updates_per_env_step: float = 4.0  # 异步版：Learner 迭代次数 ≤ 该值 × Warmup 结束后的环境步数（≤0 表示不限）
     online_calql_alpha: float = 0.5     # 在线 Critic 损失里 Cal-QL 保守项的系数 λ_C（0 = 纯 TD）
@@ -95,6 +97,15 @@ class PLDConfig:
     log_std_min: float = -5.0           # [DOC]
     log_std_max: float = 2.0            # [DOC]
     actor_q_agg: str = "min"            # [DOC] Actor loss 中双 Q 的聚合（min / mean）
+    # v8：夹爪混合残差（6 维连续机械臂残差 + 1 维越阈值夹爪残差）。π0 夹爪输出约 ±1（−1 打开，+1 关闭）。
+    #   g_pre = g_b + ξ_g·tanh(z_g)，执行 g = +1（关闭）若 g_pre ≥ 0，否则 −1（打开）；
+    #   Actor 用精确越阈概率 p_close = P(g_pre ≥ 0) 对 Q(关闭)/Q(打开) 求期望，夹爪熵为 Bernoulli 熵（独立温度 α_g）。
+    #   False = v7 及以前：夹爪直接用 π_b 的值。
+    gripper_residual: bool = False
+    gripper_scale: float = 1.2          # ξ_g；|g_b|≈1，ξ_g>1 才能越过 0；1.2 对应 [0,1] 约定下的 0.6
+    gripper_target_entropy: float = 0.008  # 夹爪 Bernoulli 熵目标（nats）；0.008 ≈ 每步翻转概率 0.1%（夹住 50 步不误翻约 95%）
+    gripper_init_temperature: float = 0.01  # α_g 初值；Bernoulli 熵最大只有 ln2，α_g=1 时熵奖励远大于 Q 差，会把翻转概率推向 50%
+    gripper_init_log_std: float = -1.0  # 夹爪维 log σ 输出层偏置的初值：σ≈0.37，随机初始化时每步翻转概率 < 0.1%
 
     # ---------------- Critic ----------------
     num_q: int = 2                      # [T5] Q functions ensemble
@@ -125,6 +136,10 @@ class PLDConfig:
 
     def resolved_target_entropy(self) -> float:
         return -self.residual_dims / 2.0 if self.target_entropy is None else self.target_entropy
+
+    def policy_dims(self) -> int:
+        """残差 Actor 输出的高斯维数：机械臂 residual_dims 维，夹爪混合残差时再加 1 维。"""
+        return self.residual_dims + (1 if self.gripper_residual else 0)
 
     def resolved_calql_target_entropy(self) -> float:
         return -float(self.action_dim) if self.calql_target_entropy is None else self.calql_target_entropy

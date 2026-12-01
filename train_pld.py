@@ -134,6 +134,7 @@ def main():
         for f in use:                                  # 读已采集好的成功轨迹（只取需要的字段）
             z = np.load(f)
             assert bool(z["success"]) and float(z["reward"][-1]) == 1.0, f
+            runcheck.check_episode_file(z, cfg, f)
             offline.add_episode({k: z[k] for k in keys}, cfg.discount)
         if use:
             log.log(event="offline_from_files", dir=str(pre_dir), episodes=offline.episodes, transitions=offline.size)

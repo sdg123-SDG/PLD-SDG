@@ -12,6 +12,46 @@ PLD（Probe, Learn, Distill）第一阶段 Residual Policy Learning 的独立复
 3. **Warmup**：100 个完整回合只用 π0 采集，成功与失败都进在线 buffer，不做任何梯度更新。
 4. **在线 RL**（`train_pld_async.py`，异步）：Actor 进程负责 π0 + 残差交互，Learner 进程负责更新。在线残差 Actor 随机初始化，在线温度从 1.0 开始；保留 Cal-QL 的 Critic 和 Target Critic。
 
+## v8（`v8` 分支，用开关启用，默认值仍是 v7）
+
+| 项 | v7 | v8 | 开关 |
+|---|---|---|---|
+| Warmup 期间更新 | 不更新 | Critic 与残差 Actor 从 Warmup 开始就更新 | `--learner-during-warmup true --learner-start 1` |
+| 在线份额不足 128 | 在线 buffer 有放回抽满 | 在线全部不放回取出，不足部分从离线补，总数仍 256 | `--online-fill-from-offline true` |
+| 在线 Critic | TD + 0.5·R | 只用 TD | `--online-calql-alpha 0` |
+| π0 执行步数 | 每次推理执行 50 步 | 推理 50 步、执行前 20 步 | `--base-n-action-steps 20` |
+| 基础策略 | LoRA32 第 30000 步 | LoRA32 续训到第 50000 步（学习率保持 2.5e-6） | `--base-checkpoint .../050000/pretrained_model` |
+| 夹爪 | 直接用 π0 的值 | 7D 混合残差（见下） | `--gripper-residual true` |
+| 日志 | Q 等为 256 条混合、最后一次迭代的值 | 离线 / 在线分开（`q_off`/`q_on`、`y_*`、`td_*`、`q1q2_*`、`mc_*`），按 1000 次迭代求平均 | 自动 |
+
+夹爪混合残差（`pld/gripper.py`）。π0 夹爪输出约 ±1（−1 打开，+1 关闭）：
+
+- 执行：$g_{\mathrm{pre}}=g_b+\xi_g\tanh z_g$，$\xi_g=1.2$；$g_{\mathrm{pre}}\ge0$ 执行 +1（关闭），否则 −1（打开）。机械臂 6 维与 q01/q99 归一化不变。
+- 越阈概率：$c=-g_b/\xi_g$，$p_{\mathrm{close}}=\Phi\big((\mu_g-\operatorname{atanh}c)/\sigma_g\big)$（$c\le-1$ 为 1，$c\ge1$ 为 0）。
+- Actor：$L=\alpha\log\pi_{\mathrm{arm}}-\alpha_g H(p)-\big[p_c\min_iQ_i(x,[\tilde a_{\mathrm{arm}},+1])+p_o\min_iQ_i(x,[\tilde a_{\mathrm{arm}},-1])\big]$，$H$ 为 Bernoulli 熵；夹爪温度 $\alpha_g$ 独立，初值 0.01，目标熵 0.008（约每步翻转 0.1%）。夹爪维初始 $\mu_g=0$、$\log\sigma_g=-1$，随机初始化时翻转概率 < 0.1%。
+- Cal-QL：策略候选的 log 权重 = −(机械臂原始 6D 对数密度 + 夹爪执行命令的对数概率)；随机候选夹爪 {−1,+1} 等概率，修正项 $7\ln2$；临时残差 Actor 同样带夹爪残差和自己的 $\alpha_g$。
+- 只用 π0 执行时（采集、Warmup）夹爪也按同一阈值转成 ±1。
+- 测试：`tests/test_gripper_hybrid.py`（越阈概率对蒙特卡洛、四种开合情况、Actor/Critic 梯度、Cal-QL 权重、补齐采样）。
+
+注意：在线不加 R 时，π0 从不翻转夹爪，"翻转"这一动作在在线阶段没有保守约束；看 `grip_flip_prob`、`grip_q_close_minus_open`。
+
+```bash
+CK=/root/disk/Residual-RL/runs/pi0_libero90_lora32/checkpoints/050000/pretrained_model
+OFF=/root/disk/Residual-RL/data/lora32_50k_n20_grip_success_libero90
+# 1. 离线数据（会同时记下失败回合，用于统计基础成功率）
+python -u collect_base_data.py --task-ids 1 --per-task 50 --checkpoint $CK \
+    --lora-base /root/disk/Residual-RL/data/libero90_8tasks/pi0_base_libero90_adapter \
+    --n-action-steps 20 --gripper-residual true --out $OFF
+# 2. Cal-QL 预训练
+V8="--base-checkpoint $CK --base-n-action-steps 20 --gripper-residual true --offline-dir $OFF"
+python -u train_pld.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v8/calql_task1 --device cuda \
+    --calql-save-steps 1000,5000,10000,15000,20000 --stop-after calql $V8
+# 3. 在线
+python -u train_pld_async.py --suite libero_90 --task-id 1 --seed 0 --out-dir runs/v8/task1_seed0 --device cuda \
+    --calql-init runs/v8/calql_task1/critic_calql.pt $V8 \
+    --learner-during-warmup true --learner-start 1 --online-fill-from-offline true --online-calql-alpha 0
+```
+
 ## v7 的主要设置（默认）
 
 | 项 | 设置 |

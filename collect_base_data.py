@@ -50,10 +50,14 @@ def main():
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--shard-index", type=int, default=0, help="多进程协作：本进程只试 attempt %% shard-count == shard-index 的序号")
     p.add_argument("--shard-count", type=int, default=1)
+    p.add_argument("--n-action-steps", type=int, default=None, help="π0 每次推理后执行的步数（默认沿用检查点，50）；v8 用 20")
+    p.add_argument("--gripper-residual", type=lambda s: s.lower() in ("1", "true", "yes"), default=False,
+                   help="v8：执行时夹爪按 0 阈值转成 ±1（与夹爪混合残差训练一致）")
     a = p.parse_args()
     torch.set_num_threads(a.threads)
 
-    cfg = PLDConfig(max_episode_steps=a.max_episode_steps)
+    cfg = PLDConfig(max_episode_steps=a.max_episode_steps, base_n_action_steps=a.n_action_steps,
+                    gripper_residual=a.gripper_residual)
     if a.camera_size:
         cfg.camera_size = a.camera_size
     ckpt = a.checkpoint or cfg.base_checkpoint
@@ -92,9 +96,14 @@ def main():
             ep, st = run_episode(env, base, cfg, n_att, "base", seed=n_att, record_raw=True)
             if st["success"]:   # 失败回合不保存、不记录
                 np.savez(d / f"ep_a{n_att:05d}.npz", language=env.language, task_id=tid, attempt=n_att,
-                         init_state=n_att % len(env.init_states), seed=n_att, success=True, **ep)
+                         init_state=n_att % len(env.init_states), seed=n_att, success=True,
+                         n_action_steps=-1 if cfg.base_n_action_steps is None else cfg.base_n_action_steps,
+                         gripper_residual=cfg.gripper_residual, base_checkpoint=ckpt, **ep)
                 n_ok += 1
                 print(json.dumps({"task_id": tid, "saved": n_ok, "attempt": n_att, "steps": st["steps"],
+                                  "sec": round(time.time() - t0, 1)}), flush=True)
+            else:   # 失败回合不保存，只记一行日志（用于统计基础策略成功率）
+                print(json.dumps({"task_id": tid, "failed_attempt": n_att, "steps": st["steps"],
                                   "sec": round(time.time() - t0, 1)}), flush=True)
             n_att += K
             tries += 1

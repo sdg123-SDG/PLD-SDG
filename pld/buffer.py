@@ -177,9 +177,21 @@ def monte_carlo_returns(rewards, discount: float) -> np.ndarray:
 
 
 def mixed_batch(offline: ReplayBuffer, online: ReplayBuffer, batch_size: int, offline_ratio: float,
-                rng: np.random.Generator, device) -> dict:
-    """RLPD 式对称回放：离线 batch·ratio 条 + 在线其余，拼成一个 batch（默认 128 + 128）。"""
+                rng: np.random.Generator, device, fill_from_offline: bool = False) -> dict:
+    """RLPD 式对称回放：离线 batch·ratio 条 + 在线其余，拼成一个 batch（默认 128 + 128）。
+    fill_from_offline=True 且在线条数不足在线份额时：在线 buffer 全部（不放回）取出，不足部分从离线补齐，总数仍为 batch_size。
+    batch["is_online"]：每条样本是否来自在线 buffer（1/0），供分开统计。"""
     n_off = int(round(batch_size * offline_ratio))
+    n_on = batch_size - n_off
+    on_idx = None
+    if fill_from_offline and online.size < n_on:
+        n_on = online.size
+        n_off = batch_size - n_on
+        on_idx = rng.permutation(online.size)[:n_on]
     a = offline.sample(n_off, rng, device)
-    b = online.sample(batch_size - n_off, rng, device)
+    a["is_online"] = torch.zeros(n_off, device=device)
+    if n_on == 0:
+        return a
+    b = online.gather(on_idx, device) if on_idx is not None else online.sample(n_on, rng, device)
+    b["is_online"] = torch.ones(n_on, device=device)
     return {k: torch.cat([a[k], b[k]], 0) for k in a}

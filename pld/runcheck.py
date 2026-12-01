@@ -12,16 +12,17 @@ import numpy as np
 # 决定离线数据内容的配置
 DATA_KEYS = ("suite", "task_id", "base_checkpoint", "base_lora_base", "base_n_action_steps", "offline_dir",
              "offline_success_episodes", "action_norm", "residual_dims", "rl_image_size", "camera_size",
-             "discount", "timeout_is_terminal")
+             "discount", "timeout_is_terminal", "base_n_action_steps", "gripper_residual")
 # 决定 Critic / 残差 Actor 网络结构与动作约定的配置（在线阶段加载 Cal-QL 检查点时必须一致）
 MODEL_KEYS = ("action_dim", "residual_dims", "action_norm", "action_scale", "entropy_space", "num_q",
               "critic_hidden_layers", "actor_hidden_layers", "hidden_dim", "latent_dim", "num_spatial_features",
               "state_embed_dim", "activation", "layer_norm", "visual_encoder", "freeze_encoder", "rl_image_size",
-              "log_std_min", "log_std_max", "calql_impl")
+              "log_std_min", "log_std_max", "calql_impl", "gripper_residual", "gripper_scale")
 # 决定 Cal-QL 预训练结果的配置（train_pld.py 复用已有 critic_calql.pt 时必须一致）
 CALQL_KEYS = tuple(dict.fromkeys(DATA_KEYS + MODEL_KEYS + (
     "calql_steps", "calql_alpha", "calql_max_target_backup", "calql_n_actions", "calql_temp", "batch_size", "lr", "weight_decay", "tau",
-    "grad_clip_norm", "reward_bias", "target_entropy", "init_temperature", "seed")))
+    "grad_clip_norm", "reward_bias", "target_entropy", "init_temperature", "seed",
+    "gripper_target_entropy", "gripper_init_temperature", "gripper_init_log_std")))
 
 
 def fingerprint(cfg_dict: dict, keys) -> dict:
@@ -63,3 +64,15 @@ def check_offline_npz(d: dict, cfg_dict: dict) -> str:
     saved = json.loads(str(d["data_fingerprint"]))
     check_or_raise(saved, cfg_dict, DATA_KEYS, "离线 buffer（offline_buffer.npz）")
     return "ok"
+
+
+def check_episode_file(z, cfg, f):
+    """collect_base_data.py 存的单条轨迹文件：π0 执行步数、夹爪执行方式、π0 检查点必须与当前配置一致。
+    旧文件没有这些字段时，只接受与旧做法一致的设置（50 步、夹爪不二值化；检查点不查）。"""
+    want = {"n_action_steps": -1 if cfg.base_n_action_steps is None else int(cfg.base_n_action_steps),
+            "gripper_residual": bool(cfg.gripper_residual), "base_checkpoint": cfg.base_checkpoint}
+    old = {"n_action_steps": -1, "gripper_residual": False, "base_checkpoint": cfg.base_checkpoint}
+    for k, v in want.items():
+        got = z[k].item() if k in z.files else old[k]
+        if got != v:
+            raise RuntimeError(f"{f} 的 {k}={got!r} 与当前配置 {v!r} 不一致")
