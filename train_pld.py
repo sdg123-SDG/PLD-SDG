@@ -36,13 +36,25 @@ from pld import runcheck  # noqa: E402
 NUM_VIEWS, STATE_DIM = 2, 8
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("--config", type=Path)
+    selected, _ = config_parser.parse_known_args(argv)
+    defaults = {}
+    fields = {f.name for f in dataclasses.fields(PLDConfig) if f.name != "extra"}
+    if selected.config:
+        with selected.config.open(encoding="utf-8") as stream:
+            defaults = json.load(stream)
+        if not isinstance(defaults, dict) or defaults.keys() - fields - {"extra"} or defaults.get("extra"):
+            p.error("--config must contain PLDConfig fields")
+    p.add_argument("--config", type=Path)
+    p.add_argument("--offline-buffer", type=Path, help="Read an existing offline buffer for Cal-QL only")
     for f in dataclasses.fields(PLDConfig):
         if f.name == "extra":
             continue
         t = f.type if isinstance(f.type, type) else str(f.type)
-        default = f.default
+        default = defaults.get(f.name, f.default)
         if t in (bool, "bool"):
             p.add_argument(f"--{f.name.replace('_', '-')}", type=lambda s: s.lower() in ("1", "true", "yes"), default=default)
         elif "int" in str(t) and "float" not in str(t):
@@ -58,7 +70,9 @@ def parse_args():
     p.add_argument("--stop-after", choices=["offline", "calql", "warmup", "none"], default="none",
                    help="跑到某阶段结束就退出（smoke 用）")
     p.add_argument("--torch-threads", type=int, default=0)
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    if a.offline_buffer and (a.stop_after != "calql" or a.fake or not a.offline_buffer.is_file()):
+        p.error("--offline-buffer requires an existing file and --stop-after calql without --fake")
     cfg = PLDConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(PLDConfig) if f.name != "extra"})
     return cfg, a
 
@@ -99,8 +113,11 @@ def main():
     log = Logger(out)
     dev = torch.device(cfg.device)
 
-    env, base = build_env_and_base(cfg, a)
-    log.log(event="task", suite=cfg.suite, task_id=cfg.task_id, task=getattr(env, "task_name", ""), language=env.language)
+    if a.offline_buffer is None:
+        env, base = build_env_and_base(cfg, a)
+        log.log(event="task", suite=cfg.suite, task_id=cfg.task_id, task=getattr(env, "task_name", ""), language=env.language)
+    else:
+        log.log(event="task", suite=cfg.suite, task_id=cfg.task_id, offline_buffer=str(a.offline_buffer))
     agent = PLDAgent(cfg, NUM_VIEWS, STATE_DIM).to(dev)
     log.log(event="model", trainable_params={n: sum(p.numel() for p in m.parameters() if p.requires_grad)
                                              for n, m in [("critic", agent.critic), ("actor", agent.actor),
@@ -115,11 +132,12 @@ def main():
     # 必须正好有 offline_success_episodes 条成功轨迹：已有文件先全部用上，不够就现场补采，补不够就报错（不静默进入 Cal-QL）。
     N = cfg.offline_success_episodes
     keys = ("images", "states", "a_base", "action", "a_base_next", "reward", "done")
-    off_path = out / "offline_buffer.npz"
+    off_path = a.offline_buffer if a.offline_buffer is not None else out / "offline_buffer.npz"
     pre_dir = Path(cfg.offline_dir) / f"task_{cfg.task_id:02d}" if (cfg.offline_dir and not a.fake) else None
-    pre_files = sorted(pre_dir.glob("ep_*.npz"), key=lambda f: int(np.load(f)["attempt"])) if pre_dir and pre_dir.is_dir() else []
-    if off_path.exists():
-        d = dict(np.load(off_path))
+    pre_files = sorted(pre_dir.glob("ep_*.npz"), key=lambda f: int(np.load(f)["attempt"])) if not a.offline_buffer and pre_dir and pre_dir.is_dir() else []
+    if a.offline_buffer or off_path.exists():
+        with np.load(off_path) as saved_buffer:
+            d = dict(saved_buffer)
         st = runcheck.check_offline_npz(d, cfg.to_dict())
         offline = ReplayBuffer(max(int(d["meta"][1]), 1), NUM_VIEWS, cfg.rl_image_size, STATE_DIM, cfg.action_dim,
                                act_bounds=bounds)

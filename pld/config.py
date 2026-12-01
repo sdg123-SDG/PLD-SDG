@@ -39,15 +39,12 @@ class PLDConfig:
     # 取尝试序号最小的 offline_success_episodes 条；不够或设为 None 则回退为训练开头现场采集。
     offline_dir: str | None = "/root/disk/Residual-RL/data/lora32_success_libero90"
     calql_steps: int = 20000            # [DOC] 预训练步数论文未给；v6 / v7 都用 20000
-    calql_impl: str = "official"        # 默认 v7："official" 见下；"v6" = 有限候选、无重要性修正、LogMeanExp（v6 原始实现）；
-                                        # "official" = 按 Cal-QL 官方源码恢复（pld/calql_restore_6d.py）：原始 6D 动作坐标的重要性修正、
-                                        # 边界截断候选权重为 0、LogSumExp、预训练 TD 取 10 个候选的最大值、预训练用 Adam 且不裁剪梯度、
-                                        # 预训练温度用官方损失形式（目标熵 −6）；在线保守项也用同一实现
-    calql_max_target_backup: bool = True  # 仅 calql_impl=official：预训练 TD 取 calql_n_actions 个候选的最大值（官方默认）；False = 单候选（实验 B）
-    calql_alpha: float = 0.5            # 预训练阶段 Cal-QL 保守系数 λ_C（与在线 online_calql_alpha 同为 0.5；论文图 14 测过 α∈{0,0.5,1}）
-    calql_n_actions: int = 10           # [DOC] Cal-QL 官方默认：每个状态采 10 个候选动作
-    calql_temp: float = 1.0             # [DOC] Cal-QL 官方默认 LogSumExp 温度
-    calql_target_entropy: float | None = None  # 已不用（Cal-QL 不再有独立 π_pre，候选动作由残差 Actor 生成）；保留只为兼容旧配置
+    calql_impl: str = "official"        # "official": raw-action importance correction; "v6": legacy estimator
+    calql_alpha: float = 0.5
+    calql_n_actions: int = 10           # candidates per CQL proposal
+    calql_backup_n_actions: int = 1    # independent next-action samples for pretraining TD
+    calql_temp: float = 1.0
+    calql_target_entropy: float | None = -3.0  # temporary Cal-QL actor only
     calql_save_steps: str | None = None # 逗号分隔的步数，在这些 Cal-QL 步额外保存 critic_calql_<N/1000>k.pt，例如 "10000,20000"
     calql_init: str | None = None       # 异步训练用：直接读取这个 Cal-QL 检查点作为初始化（不再预训练）
 

@@ -74,7 +74,7 @@ class PLDAgent(nn.Module):
         self.alpha_opt = torch.optim.AdamW([self.log_alpha], lr=cfg.lr, weight_decay=0.0)
         self.pre_actor_opt = mk(self.pre_actor.parameters())
         self.pre_alpha_opt = torch.optim.AdamW([self.pre_log_alpha], lr=cfg.lr, weight_decay=0.0)
-        if cfg.calql_impl == "official":   # 预训练用 Cal-QL 官方通用设置的独立 Adam；在线优化器（AdamW）不受影响
+        if cfg.calql_impl == "official":   # Independent Cal-QL optimizers
             from .calql_restore_6d import init_pretrain_optimizers
             init_pretrain_optimizers(self)
         elif cfg.calql_impl != "v6":
