@@ -3,7 +3,6 @@ from pathlib import Path
 import sys
 import time
 
-import numpy as np
 from openpi_client import msgpack_numpy
 from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosed
@@ -39,7 +38,7 @@ class Task1Client:
         if op == "step":
             if self.info["done"]:
                 raise RuntimeError("LIBERO reset required after terminal transition")
-            action = np.clip(to_libero_action(request["action"]), -1., 1.)
+            action = to_libero_action(request["action"])
             self.raw, reward, terminated, truncated, info = self.env.step(action)
             done = bool(terminated or truncated)
             self.info = dict(done=done, reward=float(reward), success=bool(info["is_success"]),

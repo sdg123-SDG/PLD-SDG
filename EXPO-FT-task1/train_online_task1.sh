@@ -15,7 +15,7 @@ exec "$D/.venv/bin/python" -u train_pi_robo.py \
   --config.pi05_assets_dir="$SFT/assets" --config.pi05_asset_id=local/libero90_task1 \
   --run_name=task1_sft26000_seed7 --output_dir="$D/online" \
   --client_host=127.0.0.1 --client_port=18102 --seed=7 \
-  --fsdp_devices=1 --replan_steps=5 --update_type=episode --num_updates=3 \
-  --offline_ratio=0 --batch_size=8 --utd_ratio=20 \
+  --fsdp_devices=1 --replan_steps=8 --update_type=episode --num_updates=3 \
+  --offline_ratio=0 --batch_size=64 --utd_ratio=20 \
   --checkpoint_model --checkpoint_buffer --checkpoint_interval=2000 --notqdm "$@"
 
